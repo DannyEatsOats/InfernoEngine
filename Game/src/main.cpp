@@ -159,6 +159,54 @@ public:
     }
 
     {
+      Entity *cube = CreateEntity("Primitive Cube");
+      auto *transform = cube->GetComponent<TransformComponent>();
+      transform->SetPosition(glm::vec3(2.0f, 0.5f, -2.0f));
+
+      auto *mesh = m_ResourceManager->LoadPrimitiveMesh({
+          .Type = PrimitiveMeshType::Cube,
+      });
+      auto *texture =
+          m_ResourceManager->Load<Texture>("kenney/Textures/colormap");
+      cube->AddComponent<MeshComponent>(mesh, texture);
+      cube->AddComponent<ColorComponent>(
+          glm::vec4(1.0f, 0.45f, 0.2f, 1.0f));
+    }
+
+    {
+      Entity *plane = CreateEntity("Primitive Plane 10x10");
+      auto *transform = plane->GetComponent<TransformComponent>();
+      transform->SetPosition(glm::vec3(0.0f, -0.5f, -2.0f));
+      transform->SetScale(glm::vec3(6.0f, 1.0f, 6.0f));
+
+      auto *mesh = m_ResourceManager->LoadPrimitiveMesh({
+          .Type = PrimitiveMeshType::Plane,
+          .PlaneSegmentsX = 10,
+          .PlaneSegmentsZ = 10,
+      });
+      auto *texture =
+          m_ResourceManager->Load<Texture>("kenney/Textures/colormap");
+      plane->AddComponent<MeshComponent>(mesh, texture);
+    }
+
+    {
+      Entity *sphere = CreateEntity("Primitive UV Sphere 32x16");
+      auto *transform = sphere->GetComponent<TransformComponent>();
+      transform->SetPosition(glm::vec3(-2.0f, 0.5f, -2.0f));
+      transform->SetScale(glm::vec3(2.0f));
+
+      auto *mesh = m_ResourceManager->LoadPrimitiveMesh({
+          .Type = PrimitiveMeshType::UVSphere,
+          .SphereSegments = 32,
+          .SphereRings = 16,
+      });
+      sphere->AddComponent<MeshComponent>(mesh);
+      sphere->AddComponent<ColorComponent>(
+          glm::vec4(0.25f, 0.6f, 1.0f, 1.0f));
+      sphere->AddComponent<MaterialComponent>(0.85f, 0.2f);
+    }
+
+    {
       Entity *light = CreateEntity("SpotLight");
       auto *spotlightComponent = light->AddComponent<SpotLightComponent>();
     }

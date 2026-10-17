@@ -113,6 +113,8 @@ public:
 
   void Render(const RenderWorld &renderWorld, const RenderView &view);
 
+  void WaitIdle() const;
+
   void SignalResize() { m_Resized = true; }
 
   std::optional<uint32_t> PickEntity(int32_t mouseX, int32_t mouseY) const;

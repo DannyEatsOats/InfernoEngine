@@ -13,7 +13,10 @@ layout(location = 3) out vec2 outTexCoord;
 layout(push_constant) uniform Constants {
     mat4 mvp;
     mat4 model;
+    vec4 color;
     uint id;
+    float metallic;
+    float roughness;
 } push;
 
 void main() {

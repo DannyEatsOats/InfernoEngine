@@ -1,24 +1,31 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <type_traits>
 #include <typeindex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "Inferno/Core/Memory.h"
 #include "Inferno/Renderer/DeviceContext.h"
 #include "Inferno/Renderer/Mesh.h"
+#include "Inferno/Renderer/PrimitiveMesh.h"
 #include "Inferno/Renderer/Shader.h"
 #include "Inferno/Renderer/Texture.h"
 #include "Inferno/Resource/Resource.h"
+#include "Inferno/Renderer/Geometry/GeometryGenerator.h"
 
 namespace Inferno {
 class ResourceManager {
 public:
   ResourceManager(const DeviceContext *context) : m_Context(context) {}
   ~ResourceManager() = default;
+
+  std::weak_ptr<void> GetLifetimeToken() const { return m_LifetimeToken; }
 
   // Loading
   template <typename T, typename... Args>
@@ -59,6 +66,83 @@ public:
     return resource.get();
   }
 
+  Mesh *LoadPrimitiveMesh(PrimitiveMeshDescription description) {
+    MeshData meshData;
+    std::string resourceID;
+
+    switch (description.Type) {
+    case PrimitiveMeshType::Cube:
+      resourceID = "primitive://cube";
+      break;
+    case PrimitiveMeshType::Plane:
+      description.PlaneSegmentsX =
+          std::max(description.PlaneSegmentsX, 1u);
+      description.PlaneSegmentsZ =
+          std::max(description.PlaneSegmentsZ, 1u);
+      resourceID = "primitive://plane/" +
+                   std::to_string(description.PlaneSegmentsX) + "x" +
+                   std::to_string(description.PlaneSegmentsZ);
+      break;
+    case PrimitiveMeshType::UVSphere:
+      description.SphereSegments =
+          std::max(description.SphereSegments, 3u);
+      description.SphereRings = std::max(description.SphereRings, 2u);
+      resourceID = "primitive://uv-sphere/" +
+                   std::to_string(description.SphereSegments) + "x" +
+                   std::to_string(description.SphereRings);
+      break;
+    }
+
+    const std::type_index typeIdx = std::type_index(typeid(Mesh));
+    auto &meshResources = m_Resources[typeIdx];
+    auto resourceIt = meshResources.find(resourceID);
+    if (resourceIt != meshResources.end()) {
+      return std::static_pointer_cast<Mesh>(resourceIt->second).get();
+    }
+
+    switch (description.Type) {
+    case PrimitiveMeshType::Cube:
+      meshData = GeometryGenerator::GenerateCube();
+      break;
+    case PrimitiveMeshType::Plane:
+      meshData = GeometryGenerator::GeneratePlane(
+          description.PlaneSegmentsX, description.PlaneSegmentsZ);
+      break;
+    case PrimitiveMeshType::UVSphere:
+      meshData = GeometryGenerator::GenerateUVSphere(
+          description.SphereSegments, description.SphereRings);
+      break;
+    }
+
+    Ref<Mesh> mesh = MakeRef<Mesh>(resourceID, m_Context);
+    if (!mesh->Upload(meshData)) {
+      return nullptr;
+    }
+
+    meshResources.emplace(resourceID, mesh);
+    return mesh.get();
+  }
+
+  Texture *GetDefaultWhiteTexture() {
+    constexpr const char *resourceID = "builtin://white";
+    const std::type_index typeIdx = std::type_index(typeid(Texture));
+    auto &textureResources = m_Resources[typeIdx];
+
+    auto resourceIt = textureResources.find(resourceID);
+    if (resourceIt != textureResources.end()) {
+      return std::static_pointer_cast<Texture>(resourceIt->second).get();
+    }
+
+    Ref<Texture> texture = MakeRef<Texture>(resourceID, m_Context);
+    constexpr std::array<uint8_t, 4> white = {255, 255, 255, 255};
+    if (!texture->UploadSolidColor(white)) {
+      return nullptr;
+    }
+
+    textureResources.emplace(resourceID, texture);
+    return texture.get();
+  }
+
   // Accessing
   template <typename T>
   T *GetResource(const std::string &resourceID) const {
@@ -93,6 +177,119 @@ public:
     return typeResources.find(resourceID) != typeResources.end();
   }
 
+  // Resource handle usage tracking
+  template <typename T> bool RetainResource(const std::string &resourceID) {
+    static_assert(std::is_base_of_v<Resource, T>,
+                  "ResourceManager: T must derive from Resource");
+
+    if (!HasResource<T>(resourceID)) {
+      return false;
+    }
+
+    const std::type_index typeIdx = std::type_index(typeid(T));
+    ++m_ResourceUseCounts[typeIdx][resourceID];
+
+    auto unusedTypeIt = m_UnusedResources.find(typeIdx);
+    if (unusedTypeIt != m_UnusedResources.end()) {
+      unusedTypeIt->second.erase(resourceID);
+      if (unusedTypeIt->second.empty()) {
+        m_UnusedResources.erase(unusedTypeIt);
+      }
+    }
+
+    return true;
+  }
+
+  template <typename T>
+  void ReleaseResourceReference(const std::string &resourceID) {
+    const std::type_index typeIdx = std::type_index(typeid(T));
+    auto typeCountsIt = m_ResourceUseCounts.find(typeIdx);
+    if (typeCountsIt == m_ResourceUseCounts.end()) {
+      return;
+    }
+
+    auto &typeCounts = typeCountsIt->second;
+    auto countIt = typeCounts.find(resourceID);
+    if (countIt == typeCounts.end()) {
+      return;
+    }
+
+    if (countIt->second > 1) {
+      --countIt->second;
+      return;
+    }
+
+    typeCounts.erase(countIt);
+    if (typeCounts.empty()) {
+      m_ResourceUseCounts.erase(typeCountsIt);
+    }
+
+    // Do not destroy here. The resource may still be referenced by submitted
+    // GPU work, so collection must happen at an explicitly synchronized point.
+    m_UnusedResources[typeIdx].insert(resourceID);
+  }
+
+  template <typename T>
+  size_t GetResourceUseCount(const std::string &resourceID) const {
+    const std::type_index typeIdx = std::type_index(typeid(T));
+    auto typeCountsIt = m_ResourceUseCounts.find(typeIdx);
+    if (typeCountsIt == m_ResourceUseCounts.end()) {
+      return 0;
+    }
+
+    auto countIt = typeCountsIt->second.find(resourceID);
+    return countIt != typeCountsIt->second.end() ? countIt->second : 0;
+  }
+
+  template <typename T>
+  bool IsResourceUnused(const std::string &resourceID) const {
+    const std::type_index typeIdx = std::type_index(typeid(T));
+    auto typeUnusedIt = m_UnusedResources.find(typeIdx);
+    return typeUnusedIt != m_UnusedResources.end() &&
+           typeUnusedIt->second.contains(resourceID);
+  }
+
+  // The caller must guarantee that no in-flight GPU work references these
+  // resources before calling this function.
+  size_t CollectUnusedResources() {
+    size_t collectedCount = 0;
+
+    for (const auto &[typeIdx, unusedResourceIDs] : m_UnusedResources) {
+      auto typeResourcesIt = m_Resources.find(typeIdx);
+      if (typeResourcesIt == m_Resources.end()) {
+        continue;
+      }
+
+      auto &typeResources = typeResourcesIt->second;
+      auto typeCountsIt = m_ResourceUseCounts.find(typeIdx);
+
+      for (const std::string &resourceID : unusedResourceIDs) {
+        const bool isRetained =
+            typeCountsIt != m_ResourceUseCounts.end() &&
+            typeCountsIt->second.contains(resourceID);
+        if (isRetained) {
+          continue;
+        }
+
+        auto resourceIt = typeResources.find(resourceID);
+        if (resourceIt == typeResources.end()) {
+          continue;
+        }
+
+        resourceIt->second->UnLoad();
+        typeResources.erase(resourceIt);
+        ++collectedCount;
+      }
+
+      if (typeResources.empty()) {
+        m_Resources.erase(typeResourcesIt);
+      }
+    }
+
+    m_UnusedResources.clear();
+    return collectedCount;
+  }
+
   // Releasing Resources
   template <typename T> void Release(const std::string &resourceId) {
     const std::type_index typeIdx = std::type_index(typeid(T));
@@ -108,8 +305,22 @@ public:
       return;
     }
 
+    // Live handles still resolve this resource. Destruction is deferred until
+    // their use count reaches zero and the owner explicitly releases it again.
+    if (GetResourceUseCount<T>(resourceId) != 0) {
+      return;
+    }
+
     resourceIt->second->UnLoad();
     typeResources.erase(resourceIt);
+
+    auto unusedTypeIt = m_UnusedResources.find(typeIdx);
+    if (unusedTypeIt != m_UnusedResources.end()) {
+      unusedTypeIt->second.erase(resourceId);
+      if (unusedTypeIt->second.empty()) {
+        m_UnusedResources.erase(unusedTypeIt);
+      }
+    }
 
     if (typeResources.empty()) {
       m_Resources.erase(typeResourcesIt);
@@ -124,6 +335,8 @@ public:
       typeResources.clear();
     }
     m_Resources.clear();
+    m_ResourceUseCounts.clear();
+    m_UnusedResources.clear();
   }
 
 private:
@@ -132,5 +345,15 @@ private:
   std::unordered_map<std::type_index,
                      std::unordered_map<std::string, Ref<Resource>>>
       m_Resources;
+
+  std::unordered_map<std::type_index,
+                     std::unordered_map<std::string, size_t>>
+      m_ResourceUseCounts;
+
+  std::unordered_map<std::type_index, std::unordered_set<std::string>>
+      m_UnusedResources;
+
+  // Declared last so it expires before the other manager state is destroyed.
+  std::shared_ptr<void> m_LifetimeToken = std::make_shared<uint8_t>(0);
 };
 } // namespace Inferno

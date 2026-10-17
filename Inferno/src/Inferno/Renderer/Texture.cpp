@@ -80,6 +80,30 @@ void Texture::CreateDescriptorSet(VkDescriptorPool pool,
   vkUpdateDescriptorSets(m_Context->Device, 1, &descriptorWrite, 0, nullptr);
 }
 
+bool Texture::UploadSolidColor(const std::array<uint8_t, 4> &rgba) {
+  if (!m_Context || IsLoaded()) {
+    return false;
+  }
+
+  Buffer stagingBuffer(m_Context, rgba.size(),
+                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+  void *mappedData = nullptr;
+  if (vkMapMemory(m_Context->Device, stagingBuffer.GetMemory(), 0,
+                  stagingBuffer.GetSize(), 0, &mappedData) != VK_SUCCESS) {
+    return false;
+  }
+
+  std::memcpy(mappedData, rgba.data(), rgba.size());
+  vkUnmapMemory(m_Context->Device, stagingBuffer.GetMemory());
+
+  CreateVulkanImage(stagingBuffer.Get(), 1, 1, 1);
+  m_Loaded = true;
+  return true;
+}
+
 bool Texture::DoLoad() {
   // TODO: Create canonical path
   // std::string filePath = "textures/" + GetID() + ".ktx";

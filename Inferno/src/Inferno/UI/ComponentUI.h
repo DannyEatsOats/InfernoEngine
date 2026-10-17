@@ -8,6 +8,8 @@ namespace UI {
 void DrawTransformComponent(TransformComponent *transform,
                             TransformEditorState &transformEditorState);
 void DrawCameraComponent(CameraComponent *camera);
+void DrawColorComponent(ColorComponent *color);
+void DrawMaterialComponent(MaterialComponent *material);
 void DrawDirectionalLightComponent(DirectionalLightComponent *light);
 void DrawPointLightComponent(PointLightComponent *light);
 void DrawSpotLightComponent(SpotLightComponent *light);

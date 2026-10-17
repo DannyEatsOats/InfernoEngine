@@ -244,6 +244,12 @@ void Renderer::Render(const RenderWorld &renderWorld, const RenderView &view) {
   m_FrameIndex = (m_FrameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
 }
 
+void Renderer::WaitIdle() const {
+  if (m_Context && m_Context->Device != VK_NULL_HANDLE) {
+    vkDeviceWaitIdle(m_Context->Device);
+  }
+}
+
 void Renderer::CreateGBufferImages() {
   ImageSpec albedoMetallicSpec{
       .Width = m_Context->Swapchain.Extent.width,
@@ -1204,7 +1210,10 @@ void Renderer::RecordGBufferPass(FrameData &frame,
     MeshPushConstants push{
         .Mvp = m_ActiveCamera.Proj * m_ActiveCamera.View * object.Transform,
         .Model = object.Transform,
+        .Color = object.Color,
         .EntityID = object.EntityID,
+        .Metallic = object.Metallic,
+        .Roughness = object.Roughness,
     };
 
     vkCmdPushConstants(frame.CommandBuffer, m_GBufferPipeline.Layout,
@@ -1343,6 +1352,7 @@ void Renderer::RecordDeferredLightingPass(FrameData &frame,
           static_cast<uint32_t>(std::min(renderWorld.SpotLights.size(),
                                          static_cast<size_t>(MAX_SPOT_LIGHTS))),
           m_LightTileCountX, m_LightTileCountY),
+      .CameraPosition = glm::inverse(view.Camera.View)[3],
   };
 
   if (!renderWorld.DirectionalLights.empty()) {
@@ -1809,7 +1819,10 @@ void Renderer::RecordForwardPass(FrameData &frame,
     MeshPushConstants push{
         .Mvp = m_ActiveCamera.Proj * m_ActiveCamera.View * object.Transform,
         .Model = object.Transform,
+        .Color = object.Color,
         .EntityID = object.EntityID,
+        .Metallic = object.Metallic,
+        .Roughness = object.Roughness,
     };
 
     vkCmdPushConstants(frame.CommandBuffer, m_ForwardPipeline.Layout,

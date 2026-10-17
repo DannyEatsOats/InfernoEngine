@@ -46,6 +46,7 @@ private:
   void BuildRenderWorld();
 
   void SwitchScene();
+  void CollectUnusedResources();
 
 private:
   // ArenaAllocator m_EngineArena;

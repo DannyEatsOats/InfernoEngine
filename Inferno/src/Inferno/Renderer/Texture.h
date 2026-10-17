@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vulkan/vulkan_core.h>
 
@@ -26,6 +27,7 @@ public:
 
   VkDescriptorSet GetDescriptorSet() const { return m_DescriptorSet; }
   void CreateDescriptorSet(VkDescriptorPool pool, VkDescriptorSetLayout layout);
+  bool UploadSolidColor(const std::array<uint8_t, 4> &rgba);
 
 protected:
   bool DoLoad() override;

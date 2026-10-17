@@ -355,6 +355,14 @@ void EditorSystem::DrawComponentsPantel(Entity *entity) {
     UI::DrawCameraComponent(camera);
   }
 
+  if (auto *color = entity->GetComponent<ColorComponent>()) {
+    UI::DrawColorComponent(color);
+  }
+
+  if (auto *material = entity->GetComponent<MaterialComponent>()) {
+    UI::DrawMaterialComponent(material);
+  }
+
   if (auto *light = entity->GetComponent<DirectionalLightComponent>()) {
     UI::DrawDirectionalLightComponent(light);
   }

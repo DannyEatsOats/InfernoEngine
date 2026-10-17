@@ -11,6 +11,9 @@ class Texture;
 
 struct RenderObject {
   glm::mat4 Transform{1.0f};
+  glm::vec4 Color{1.0f};
+  float Metallic = 0.0f;
+  float Roughness = 0.7f;
   const Mesh *MeshResource = nullptr;
   Texture *TextureResource = nullptr;
   uint32_t EntityID = 0;

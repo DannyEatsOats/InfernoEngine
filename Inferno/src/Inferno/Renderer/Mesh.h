@@ -4,6 +4,7 @@
 #include "Inferno/Renderer/BoundingBox.h"
 #include "Inferno/Renderer/Buffer.h"
 #include "Inferno/Renderer/DeviceContext.h"
+#include "Inferno/Renderer/MeshData.h"
 #include "Inferno/Renderer/Vertices.h"
 #include "Inferno/Resource/Resource.h"
 #include <vector>
@@ -13,10 +14,6 @@
 #include <glm/gtx/hash.hpp>
 
 namespace Inferno {
-class GeometryGenerator;
-
-
-
 class Mesh : public Resource {
 public:
   explicit Mesh(const std::string &id, const DeviceContext *context)
@@ -39,24 +36,22 @@ public:
   uint32_t GetVertexCount() const { return m_VertexCount; }
   uint32_t GetIndexCount() const { return m_IndexCount; }
 
+  bool Upload(const MeshData &meshData);
+
 protected:
   bool DoLoad() override;
 
   bool DoUnLoad() override;
 
 private:
-  bool LoadMeshData(std::string &filePath,
-                    std::vector<MeshVertex> &vertexBuffer,
-                    std::vector<uint32_t> &indexBuffer);
-
-  void SetGeometryData(std::vector<MeshVertex> &vertexBufferData,
-                       std::vector<uint32_t> &indexBufferData);
+  bool LoadMeshData(std::string &filePath, MeshData &meshData);
 
   void CleanUp() {
     m_Context = nullptr;
 
     m_IndexBuffer.reset();
     m_VertexBuffer.reset();
+    m_BoundingBox.reset();
   }
 
 private:
@@ -69,8 +64,6 @@ private:
 
   uint32_t m_VertexCount = 0;
   uint32_t m_IndexCount = 0;
-
-  friend class GeometryGenerator;
 };
 } // namespace Inferno
 

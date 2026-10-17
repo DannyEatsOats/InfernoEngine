@@ -104,6 +104,44 @@ void UI::DrawCameraComponent(CameraComponent *camera) {
   ImGui::PopID();
 }
 
+void UI::DrawColorComponent(ColorComponent *color) {
+  if (!color)
+    return;
+
+  ImGui::PushID(color);
+
+  if (ImGui::CollapsingHeader("Color", ImGuiTreeNodeFlags_DefaultOpen)) {
+    glm::vec4 tint = color->GetColor();
+    if (ImGui::ColorEdit4("Tint", glm::value_ptr(tint))) {
+      color->SetColor(tint);
+    }
+  }
+
+  ImGui::PopID();
+}
+
+void UI::DrawMaterialComponent(MaterialComponent *material) {
+  if (!material)
+    return;
+
+  ImGui::PushID(material);
+
+  if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+    float metallic = material->GetMetallic();
+    float roughness = material->GetRoughness();
+
+    if (ImGui::SliderFloat("Metallic", &metallic, 0.0f, 1.0f, "%.2f")) {
+      material->SetMetallic(metallic);
+    }
+
+    if (ImGui::SliderFloat("Roughness", &roughness, 0.0f, 1.0f, "%.2f")) {
+      material->SetRoughness(roughness);
+    }
+  }
+
+  ImGui::PopID();
+}
+
 void UI::DrawDirectionalLightComponent(DirectionalLightComponent *light) {
   if (!light)
     return;

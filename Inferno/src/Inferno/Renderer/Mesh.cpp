@@ -2,6 +2,7 @@
 #include "Inferno/Core/Memory.h"
 #include "glm/geometric.hpp"
 #include <filesystem>
+#include <limits>
 #include <pch.h>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,7 @@ Mesh::Mesh(Mesh &&other)
     : Resource(std::move(other)), m_Context(other.m_Context),
       m_VertexBuffer(std::move(other.m_VertexBuffer)),
       m_IndexBuffer(std::move(other.m_IndexBuffer)),
+      m_BoundingBox(std::move(other.m_BoundingBox)),
       m_VertexCount(other.m_VertexCount), m_IndexCount(other.m_IndexCount) {
   other.m_Context = nullptr;
   other.m_VertexCount = 0;
@@ -35,6 +37,7 @@ Mesh &Mesh::operator=(Mesh &&other) {
   m_Context = other.m_Context;
   m_VertexBuffer = std::move(other.m_VertexBuffer);
   m_IndexBuffer = std::move(other.m_IndexBuffer);
+  m_BoundingBox = std::move(other.m_BoundingBox);
   m_VertexCount = other.m_VertexCount;
   m_IndexCount = other.m_IndexCount;
 
@@ -47,28 +50,12 @@ Mesh &Mesh::operator=(Mesh &&other) {
 bool Mesh::DoLoad() {
   std::string filePath = "assets/models/" + GetID() + ".obj";
 
-  std::vector<MeshVertex> vertices;
-  std::vector<uint32_t> indices;
-  if (!LoadMeshData(filePath, vertices, indices)) {
+  MeshData meshData;
+  if (!LoadMeshData(filePath, meshData)) {
     return false;
   }
 
-  m_VertexCount = static_cast<uint32_t>(vertices.size());
-  m_IndexCount = static_cast<uint32_t>(indices.size());
-
-  // TODO: move these params inside cosntructor, only pass the vector to
-  // Buffers
-  m_VertexBuffer = MakeScope<VertexBuffer<MeshVertex>>(
-      m_Context, sizeof(MeshVertex) * m_VertexCount);
-  m_VertexBuffer->SetLayout(MeshVertex::GetLayout());
-
-  m_IndexBuffer = MakeScope<IndexBuffer>(
-      m_Context, sizeof(indices[0]) * m_IndexCount, VK_INDEX_TYPE_UINT32);
-
-  m_VertexBuffer->Upload(vertices.data());
-  m_IndexBuffer->Upload(indices.data());
-
-  return true;
+  return Upload(meshData);
 }
 
 bool Mesh::DoUnLoad() {
@@ -79,9 +66,7 @@ bool Mesh::DoUnLoad() {
   return true;
 }
 
-bool Mesh::LoadMeshData(std::string &filePath,
-                        std::vector<MeshVertex> &vertexBuffer,
-                        std::vector<uint32_t> &indexBuffer) {
+bool Mesh::LoadMeshData(std::string &filePath, MeshData &meshData) {
   std::filesystem::path exePath =
       std::filesystem::canonical("/proc/self/exe").parent_path();
   std::filesystem::path fullPath = exePath / filePath;
@@ -97,6 +82,8 @@ bool Mesh::LoadMeshData(std::string &filePath,
   }
 
   std::unordered_map<MeshVertex, uint32_t> uniqueVertices{};
+  glm::vec3 boundsMin(std::numeric_limits<float>::max());
+  glm::vec3 boundsMax(std::numeric_limits<float>::lowest());
 
   for (const auto &shape : shapes) {
     for (const auto &index : shape.mesh.indices) {
@@ -131,41 +118,50 @@ bool Mesh::LoadMeshData(std::string &filePath,
       vertex.Color = {1.0f, 1.0f, 1.0f};
 
       auto [it, inserted] = uniqueVertices.insert(
-          {vertex, static_cast<uint32_t>(vertexBuffer.size())});
+          {vertex, static_cast<uint32_t>(meshData.Vertices.size())});
 
       if (inserted) {
-        vertexBuffer.push_back(vertex);
+        meshData.Vertices.push_back(vertex);
+        boundsMin = glm::min(boundsMin, vertex.Position);
+        boundsMax = glm::max(boundsMax, vertex.Position);
       }
 
-      indexBuffer.push_back(it->second);
+      meshData.Indices.push_back(it->second);
     }
   }
 
-  INFERNO_LOG_INFO("Mesh {} VERTEX COUNT: {}", filePath, vertexBuffer.size());
+  if (meshData.Vertices.empty() || meshData.Indices.empty()) {
+    return false;
+  }
+
+  meshData.Bounds = BoundingBox(boundsMin, boundsMax);
+
+  INFERNO_LOG_INFO("Mesh {} VERTEX COUNT: {}", filePath,
+                   meshData.Vertices.size());
 
   return true;
 }
 
-void Mesh::SetGeometryData(std::vector<MeshVertex> &vertexBufferData,
-                           std::vector<uint32_t> &indexBufferData) {
-  m_VertexCount = static_cast<uint32_t>(vertexBufferData.size());
-  m_IndexCount = static_cast<uint32_t>(indexBufferData.size());
-
-  if (!m_VertexBuffer) {
-    m_VertexBuffer = MakeScope<VertexBuffer<MeshVertex>>(
-        m_Context, sizeof(MeshVertex) * m_VertexCount);
-    m_VertexBuffer->SetLayout(MeshVertex::GetLayout());
+bool Mesh::Upload(const MeshData &meshData) {
+  if (!m_Context || meshData.Vertices.empty() || meshData.Indices.empty()) {
+    return false;
   }
 
-  if (!m_IndexBuffer) {
-    m_IndexBuffer = MakeScope<IndexBuffer>(
-        m_Context, sizeof(indexBufferData[0]) * indexBufferData.size(),
-        VK_INDEX_TYPE_UINT32);
-  }
+  m_VertexCount = static_cast<uint32_t>(meshData.Vertices.size());
+  m_IndexCount = static_cast<uint32_t>(meshData.Indices.size());
 
-  m_VertexBuffer->Upload(vertexBufferData.data());
-  m_IndexBuffer->Upload(indexBufferData.data());
+  m_VertexBuffer = MakeScope<VertexBuffer<MeshVertex>>(
+      m_Context, sizeof(MeshVertex) * m_VertexCount);
+  m_VertexBuffer->SetLayout(MeshVertex::GetLayout());
+
+  m_IndexBuffer = MakeScope<IndexBuffer>(
+      m_Context, sizeof(uint32_t) * m_IndexCount, VK_INDEX_TYPE_UINT32);
+
+  m_VertexBuffer->Upload(meshData.Vertices.data());
+  m_IndexBuffer->Upload(meshData.Indices.data());
+  m_BoundingBox = MakeScope<BoundingBox>(meshData.Bounds);
 
   m_Loaded = true;
+  return true;
 }
 } // namespace Inferno

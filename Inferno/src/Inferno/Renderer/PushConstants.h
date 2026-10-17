@@ -12,8 +12,17 @@ namespace Inferno {
 struct MeshPushConstants {
   glm::mat4 Mvp;
   glm::mat4 Model;
+  glm::vec4 Color;
   uint32_t EntityID;
+  float Metallic;
+  float Roughness;
 };
+
+static_assert(offsetof(MeshPushConstants, Color) == 128);
+static_assert(offsetof(MeshPushConstants, EntityID) == 144);
+static_assert(offsetof(MeshPushConstants, Metallic) == 148);
+static_assert(offsetof(MeshPushConstants, Roughness) == 152);
+static_assert(sizeof(MeshPushConstants) == 156);
 
 struct OutlinePushConstants {
   glm::vec3 Color;
@@ -50,14 +59,16 @@ struct DeferredLightingPushConstants {
   glm::vec4 LightColorIntensity;
   glm::vec4 Settings;
   glm::uvec4 LightCounts;
+  glm::vec4 CameraPosition;
 };
 
-static_assert(sizeof(DeferredLightingPushConstants) == 128);
+static_assert(sizeof(DeferredLightingPushConstants) == 144);
 static_assert(offsetof(DeferredLightingPushConstants, LightDirection) == 64);
 static_assert(offsetof(DeferredLightingPushConstants, LightColorIntensity) ==
               80);
 static_assert(offsetof(DeferredLightingPushConstants, Settings) == 96);
 static_assert(offsetof(DeferredLightingPushConstants, LightCounts) == 112);
+static_assert(offsetof(DeferredLightingPushConstants, CameraPosition) == 128);
 
 struct TiledLightCullingPushConstants {
   glm::mat4 ViewProjection;

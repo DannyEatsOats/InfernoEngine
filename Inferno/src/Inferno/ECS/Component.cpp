@@ -111,6 +111,16 @@ Scope<Component> CameraComponent::Clone() {
   return cloned;
 }
 
+// -------- COLOR COMPONENT --------
+Scope<Component> ColorComponent::Clone() {
+  return MakeScope<ColorComponent>(m_Color);
+}
+
+// -------- MATERIAL COMPONENT --------
+Scope<Component> MaterialComponent::Clone() {
+  return MakeScope<MaterialComponent>(m_Metallic, m_Roughness);
+}
+
 // -------- DIRECTIONAL LIGHT COMPONENT --------
 Scope<Component> DirectionalLightComponent::Clone() {
   Scope<DirectionalLightComponent> cloned =

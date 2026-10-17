@@ -303,12 +303,26 @@ void Engine::BuildRenderWorld() {
 
     const Mesh *mesh = meshComponent->GetMesh();
     Texture *texture = meshComponent->GetTexture();
+    auto *colorComponent = entity->GetComponent<ColorComponent>();
+    auto *materialComponent = entity->GetComponent<MaterialComponent>();
 
-    if (!mesh || !texture)
+    if (!mesh)
+      continue;
+
+    if (!texture) {
+      texture = m_ResourceManager->GetDefaultWhiteTexture();
+    }
+
+    if (!texture)
       continue;
 
     m_RenderWorld.Objects.push_back({
         .Transform = transform->GetTransformmatrix(),
+        .Color = colorComponent ? colorComponent->GetColor() : glm::vec4(1.0f),
+        .Metallic =
+            materialComponent ? materialComponent->GetMetallic() : 0.0f,
+        .Roughness =
+            materialComponent ? materialComponent->GetRoughness() : 0.7f,
         .MeshResource = mesh,
         .TextureResource = texture,
         .EntityID = entity->GetID(),
@@ -330,6 +344,21 @@ void Engine::SwitchScene() {
   m_ActiveScene->SetEventCallback([this](Event &e) { this->OnEvent(e); });
   m_ActiveScene->LoadScene();
   m_ActiveScene->OnAttach();
+
+  CollectUnusedResources();
+}
+
+void Engine::CollectUnusedResources() {
+  // RenderWorld stores non-owning resource pointers from the previous frame.
+  m_RenderWorld = {};
+
+  // Resource destruction is safe only after all submitted GPU work completes.
+  m_Renderer->WaitIdle();
+  const size_t collectedCount = m_ResourceManager->CollectUnusedResources();
+
+  if (collectedCount > 0) {
+    INFERNO_LOG_INFO("Collected {} unused resources", collectedCount);
+  }
 }
 
 void Engine::QueueActiveScene(Scope<Scene> scene) {
@@ -407,6 +436,8 @@ void Engine::OnGameRuntimeStop() {
   m_ActiveScene->OnAttach();
 
   m_RuntimeMode = RuntimeMode::EDITOR;
+
+  CollectUnusedResources();
 
   INFERNO_LOG_INFO("Stopped Gameplay Runtime");
 }

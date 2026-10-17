@@ -33,6 +33,8 @@ add_library(Inferno
         src/Inferno/Renderer/Image.cpp
         src/Inferno/Renderer/Mesh.h
         src/Inferno/Renderer/Mesh.cpp
+        src/Inferno/Renderer/MeshData.h
+        src/Inferno/Renderer/PrimitiveMesh.h
         src/Inferno/Renderer/Renderer.h
         src/Inferno/Renderer/Renderer.cpp
         src/Inferno/Renderer/Pipeline.h
@@ -49,8 +51,8 @@ add_library(Inferno
         src/Inferno/Renderer/VulkanUtils.h
         src/Inferno/Renderer/VulkanUtils.cpp
         # TOOLS
-        src/Inferno/Tools/GeometryGenerator.h
-        src/Inferno/Tools/GeometryGenerator.cpp
+        src/Inferno/Renderer/Geometry/GeometryGenerator.h
+        src/Inferno/Renderer/Geometry/GeometryGenerator.cpp
         src/Inferno/Tools/EditorSystem.h
         src/Inferno/Tools/EditorSystem.cpp
         src/Inferno/Tools/GUISystem.h

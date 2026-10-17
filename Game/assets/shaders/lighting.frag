@@ -49,7 +49,10 @@ layout(push_constant) uniform Constants {
     vec4 lightColorIntensity;
     vec4 settings;
     uvec4 lightCounts;
+    vec4 cameraPosition;
 } push;
+
+const float PI = 3.14159265359;
 
 vec3 ReconstructWorldPosition(float depth) {
     vec2 ndc = inTexCoord * 2.0 - 1.0;
@@ -67,6 +70,68 @@ float CalculateRangeAttenuation(float distanceSquared, float range) {
         1.0 - normalizedDistanceSquared * normalizedDistanceSquared,
         0.0, 1.0);
     return (rangeFade * rangeFade) / max(distanceSquared, 0.01);
+}
+
+float DistributionGGX(vec3 normal, vec3 halfVector, float roughness) {
+    float alpha = roughness * roughness;
+    float alphaSquared = alpha * alpha;
+    float normalDotHalf = max(dot(normal, halfVector), 0.0);
+    float normalDotHalfSquared = normalDotHalf * normalDotHalf;
+
+    float denominator =
+        normalDotHalfSquared * (alphaSquared - 1.0) + 1.0;
+    return alphaSquared /
+           max(PI * denominator * denominator, 0.000001);
+}
+
+float GeometrySchlickGGX(float normalDotDirection, float roughness) {
+    float adjustedRoughness = roughness + 1.0;
+    float k = (adjustedRoughness * adjustedRoughness) / 8.0;
+    return normalDotDirection /
+           max(normalDotDirection * (1.0 - k) + k, 0.000001);
+}
+
+float GeometrySmith(vec3 normal, vec3 viewDirection, vec3 lightDirection,
+                    float roughness) {
+    float normalDotView = max(dot(normal, viewDirection), 0.0);
+    float normalDotLight = max(dot(normal, lightDirection), 0.0);
+    return GeometrySchlickGGX(normalDotView, roughness) *
+           GeometrySchlickGGX(normalDotLight, roughness);
+}
+
+vec3 FresnelSchlick(float cosine, vec3 baseReflectance) {
+    float fresnelFactor = pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+    return baseReflectance + (1.0 - baseReflectance) * fresnelFactor;
+}
+
+vec3 EvaluateDirectLight(vec3 albedo, float metallic, float roughness,
+                         vec3 normal, vec3 viewDirection,
+                         vec3 lightDirection, vec3 radiance) {
+    float normalDotLight = max(dot(normal, lightDirection), 0.0);
+    float normalDotView = max(dot(normal, viewDirection), 0.0);
+    if (normalDotLight <= 0.0 || normalDotView <= 0.0)
+        return vec3(0.0);
+
+    vec3 halfVector = normalize(viewDirection + lightDirection);
+    vec3 baseReflectance = mix(vec3(0.04), albedo, metallic);
+
+    float distribution =
+        DistributionGGX(normal, halfVector, roughness);
+    float geometry = GeometrySmith(normal, viewDirection, lightDirection,
+                                   roughness);
+    vec3 fresnel = FresnelSchlick(
+        max(dot(halfVector, viewDirection), 0.0), baseReflectance);
+
+    vec3 specularNumerator = distribution * geometry * fresnel;
+    float specularDenominator =
+        max(4.0 * normalDotView * normalDotLight, 0.001);
+    vec3 specular = specularNumerator / specularDenominator;
+
+    vec3 specularWeight = fresnel;
+    vec3 diffuseWeight = (vec3(1.0) - specularWeight) * (1.0 - metallic);
+    vec3 diffuse = diffuseWeight * albedo / PI;
+
+    return (diffuse + specular) * radiance * normalDotLight;
 }
 
 void main() {
@@ -89,6 +154,11 @@ void main() {
 
     vec3 albedo = albedoMetallic.rgb;
     vec3 normal = normalize(normalRoughness.xyz);
+    float metallic = clamp(albedoMetallic.a, 0.0, 1.0);
+    float roughness = clamp(normalRoughness.a, 0.04, 1.0);
+    vec3 toCamera = push.cameraPosition.xyz - worldPosition;
+    vec3 viewDirection =
+        toCamera * inversesqrt(max(dot(toCamera, toCamera), 0.0001));
     float ambientIntensity = push.settings.x;
     bool hasDirectionalLight = push.settings.y > 0.5;
 
@@ -96,10 +166,11 @@ void main() {
 
     if (hasDirectionalLight) {
         vec3 surfaceToLight = normalize(-push.lightDirection.xyz);
-        float diffuseFactor = max(dot(normal, surfaceToLight), 0.0);
         vec3 radiance =
             push.lightColorIntensity.rgb * push.lightColorIntensity.a;
-        lighting += albedo * radiance * diffuseFactor;
+        lighting += EvaluateDirectLight(
+            albedo, metallic, roughness, normal, viewDirection,
+            surfaceToLight, radiance);
     }
 
     const uint maxPointLightsPerTile = 128;
@@ -116,12 +187,13 @@ void main() {
         float distanceSquared = dot(toLight, toLight);
         vec3 surfaceToLight =
             toLight * inversesqrt(max(distanceSquared, 0.0001));
-        float diffuseFactor = max(dot(normal, surfaceToLight), 0.0);
         float attenuation = CalculateRangeAttenuation(
             distanceSquared, light.positionRange.w);
         vec3 radiance = light.colorIntensity.rgb *
                         light.colorIntensity.a * attenuation;
-        lighting += albedo * radiance * diffuseFactor;
+        lighting += EvaluateDirectLight(
+            albedo, metallic, roughness, normal, viewDirection,
+            surfaceToLight, radiance);
     }
 
     const uint maxSpotLightsPerTile = 64;
@@ -149,13 +221,14 @@ void main() {
         float coneFalloffExponent = max(light.outerConeCos.y, 0.0001);
         float coneAttenuation = pow(coneFactor, coneFalloffExponent);
 
-        float diffuseFactor = max(dot(normal, surfaceToLight), 0.0);
         float rangeAttenuation = CalculateRangeAttenuation(
             distanceSquared, light.positionRange.w);
         vec3 radiance = light.colorIntensity.rgb *
                         light.colorIntensity.a *
                         rangeAttenuation * coneAttenuation;
-        lighting += albedo * radiance * diffuseFactor;
+        lighting += EvaluateDirectLight(
+            albedo, metallic, roughness, normal, viewDirection,
+            surfaceToLight, radiance);
     }
 
     outColor = vec4(lighting, 1.0);

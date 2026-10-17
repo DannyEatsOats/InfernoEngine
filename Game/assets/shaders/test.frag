@@ -13,10 +13,13 @@ layout(set = 0, binding = 0) uniform sampler2D albedoTexture;
 layout(push_constant) uniform Constants {
     mat4 mvp;
     mat4 model;
+    vec4 color;
     uint id;
+    float metallic;
+    float roughness;
 } push;
 
 void main() {
-    outFinalColor = texture(albedoTexture, inTexCoord);
+    outFinalColor = texture(albedoTexture, inTexCoord) * push.color;
     outEntityID = push.id;
 }

@@ -116,6 +116,46 @@ private:
   Camera m_Camera;
 };
 
+// -------- COLOR COMPONENT --------
+class ColorComponent : public Component {
+public:
+  explicit ColorComponent(const glm::vec4 &color = glm::vec4(1.0f))
+      : m_Color(color) {}
+
+  const glm::vec4 &GetColor() const { return m_Color; }
+  void SetColor(const glm::vec4 &color) { m_Color = color; }
+
+  Scope<Component> Clone() override;
+
+private:
+  glm::vec4 m_Color{1.0f};
+};
+
+// -------- MATERIAL COMPONENT --------
+class MaterialComponent : public Component {
+public:
+  explicit MaterialComponent(float metallic = 0.0f, float roughness = 0.7f) {
+    SetMetallic(metallic);
+    SetRoughness(roughness);
+  }
+
+  float GetMetallic() const { return m_Metallic; }
+  float GetRoughness() const { return m_Roughness; }
+
+  void SetMetallic(float metallic) {
+    m_Metallic = glm::clamp(metallic, 0.0f, 1.0f);
+  }
+  void SetRoughness(float roughness) {
+    m_Roughness = glm::clamp(roughness, 0.0f, 1.0f);
+  }
+
+  Scope<Component> Clone() override;
+
+private:
+  float m_Metallic = 0.0f;
+  float m_Roughness = 0.7f;
+};
+
 // -------- DIRECTIONAL LIGHT COMPONENT --------
 class DirectionalLightComponent : public Component {
 public:
@@ -190,7 +230,7 @@ class Mesh;
 class Material;
 class MeshComponent : public Component {
 public:
-  MeshComponent(Mesh *mesh, Texture *texture)
+  explicit MeshComponent(Mesh *mesh, Texture *texture = nullptr)
       : m_Mesh(mesh), m_Texture(texture) {}
 
   void SetMesh(Mesh *mesh) { m_Mesh = mesh; }

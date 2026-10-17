@@ -30,7 +30,7 @@ struct alignas(16) SpotLightData {
   glm::vec4 PositionRange{0.0f, 0.0f, 0.0f, 10.0f};
   glm::vec4 DirectionInnerConeCos{0.0f, -1.0f, 0.0f, 0.9f};
   glm::vec4 ColorIntensity{1.0f, 1.0f, 1.0f, 1.0f};
-  glm::vec4 OuterConeCos{0.8f, 0.0f, 0.0f, 0.0f};
+  glm::vec4 OuterConeCos{0.8f, 1.0f, 0.0f, 0.0f};
 };
 
 static_assert(sizeof(DirectionalLightData) == 32);

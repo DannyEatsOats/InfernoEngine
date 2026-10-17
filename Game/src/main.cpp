@@ -100,7 +100,6 @@ public:
     {
       Entity *ship = CreateEntity("ship");
       auto *transform = ship->AddComponent<TransformComponent>();
-      ship->AddComponent<SpotLightComponent>();
 
       /*
       auto rotation = transform->GetRotation();
@@ -128,10 +127,16 @@ public:
     }
 
     {
+        Entity* sun = CreateEntity("sun");
+        sun->AddComponent<DirectionalLightComponent>();
+
+        auto* transform = sun->GetComponent<TransformComponent>();
+        transform->SetPosition(glm::vec3(-40.0f, 20.0f, 0.0f));
+    }
+
+    {
       Entity *island1 = CreateEntity("island1");
       auto *transform = island1->AddComponent<TransformComponent>();
-
-      transform->SetPosition(glm::vec3(-6.0f, 0.0f, 0.0f));
 
       auto mesh = m_ResourceManager->Load<Mesh>(
           "kenney/Models/OBJ format/patch-sand-foliage");
@@ -156,6 +161,11 @@ public:
     {
       Entity *light = CreateEntity("SpotLight");
       auto *spotlightComponent = light->AddComponent<SpotLightComponent>();
+    }
+
+    {
+      Entity *light = CreateEntity("PointLight");
+      auto *pointlightComponent = light->AddComponent<PointLightComponent>();
     }
   }
 

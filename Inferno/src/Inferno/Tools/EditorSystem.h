@@ -49,6 +49,12 @@ public:
   void DrawTransformGizmos(Entity *entity, const RenderCamera &camera);
 
 private:
+  void AppendCircle(std::vector<DebugLineVertex> &debugLines,
+                    const glm::vec3 &center, const glm::vec3 &axisA,
+                    const glm::vec3 &axisB, float radius, uint32_t segmentCount,
+                    const glm::vec4 &color) const;
+
+private:
   const Renderer *m_Renderer = nullptr;
   uint32_t m_SelectedEntityID = Entity::NULL_ENTITY;
   GBufferDebugView m_GBufferDebugView = GBufferDebugView::LIT;

@@ -142,6 +142,7 @@ Scope<Component> SpotLightComponent::Clone() {
   cloned->m_Range = m_Range;
   cloned->m_InnerConeAngleDegrees = m_InnerConeAngleDegrees;
   cloned->m_OuterConeAngleDegrees = m_OuterConeAngleDegrees;
+  cloned->m_ConeFalloffExponent = m_ConeFalloffExponent;
 
   return cloned;
 }

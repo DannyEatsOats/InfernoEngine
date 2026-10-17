@@ -59,7 +59,7 @@ void Pipeline::Init(VkDevice device, PipelineDescription &description) {
       .cullMode = description.CullMode,
       .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
       .depthBiasEnable = VK_FALSE,
-      .lineWidth = 1.0f,
+      .lineWidth = description.LineWidth,
   };
 
   // Multisampling

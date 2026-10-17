@@ -148,7 +148,7 @@ public:
 private:
   glm::vec3 m_Color{1.0f};
   float m_Intensity = 1.0f;
-  float m_Range = 10.0f;
+  float m_Range = 2.0f;
 };
 
 // -------- SPOT LIGHT COMPONENT --------
@@ -159,6 +159,7 @@ public:
   float GetRange() const { return m_Range; }
   float GetInnerConeAngleDegrees() const { return m_InnerConeAngleDegrees; }
   float GetOuterConeAngleDegrees() const { return m_OuterConeAngleDegrees; }
+  float GetConeFalloffExponent() const { return m_ConeFalloffExponent; }
 
   void SetColor(const glm::vec3 &color) { m_Color = color; }
   void SetIntensity(float intensity) { m_Intensity = intensity; }
@@ -169,15 +170,19 @@ public:
   void SetOuterConeAngleDegrees(float angle) {
     m_OuterConeAngleDegrees = angle;
   }
+  void SetConeFalloffExponent(float exponent) {
+    m_ConeFalloffExponent = exponent;
+  }
 
   Scope<Component> Clone() override;
 
 private:
   glm::vec3 m_Color{1.0f};
   float m_Intensity = 1.0f;
-  float m_Range = 10.0f;
+  float m_Range = 2.0f;
   float m_InnerConeAngleDegrees = 20.0f;
   float m_OuterConeAngleDegrees = 30.0f;
+  float m_ConeFalloffExponent = 1.0f;
 };
 
 // -------- MESH COMPONENT --------

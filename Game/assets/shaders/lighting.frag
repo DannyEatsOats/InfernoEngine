@@ -139,10 +139,15 @@ void main() {
         vec3 lightToSurface = -surfaceToLight;
         float coneCos = dot(normalize(light.directionInnerConeCos.xyz),
                             lightToSurface);
-        float coneAttenuation = smoothstep(
-            light.outerConeCos.x,
-            light.directionInnerConeCos.w,
-            coneCos);
+        float coneCosRange = max(
+            light.directionInnerConeCos.w - light.outerConeCos.x,
+            0.0001);
+        float coneFactor = clamp(
+            (coneCos - light.outerConeCos.x) / coneCosRange,
+            0.0,
+            1.0);
+        float coneFalloffExponent = max(light.outerConeCos.y, 0.0001);
+        float coneAttenuation = pow(coneFactor, coneFalloffExponent);
 
         float diffuseFactor = max(dot(normal, surfaceToLight), 0.0);
         float rangeAttenuation = CalculateRangeAttenuation(

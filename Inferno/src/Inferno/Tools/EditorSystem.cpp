@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <pch.h>
 
@@ -130,47 +132,168 @@ void EditorSystem::AppendDebugLines(
   if (entityIt == entities.end())
     return;
 
+  constexpr glm::vec4 color{1.0f, 1.0f, 0.0f, 1.0f};
+
+  // Camera Frustum
   auto *camera = (*entityIt)->GetComponent<CameraComponent>();
-  if (!camera)
-    return;
+  if (camera) {
+    const glm::mat4 view = camera->GetViewMatrix();
+    const glm::mat4 projection = camera->GetProjectionMatrix();
+    const glm::mat4 inverseViewProjection = glm::inverse(projection * view);
 
-  const glm::mat4 view = camera->GetViewMatrix();
-  const glm::mat4 projection = camera->GetProjectionMatrix();
-  const glm::mat4 inverseViewProjection = glm::inverse(projection * view);
+    constexpr float visualizationDistance = 2.0f;
+    const glm::vec4 projectedDistance =
+        projection * glm::vec4(0.0f, 0.0f, -visualizationDistance, 1.0f);
+    const float farNdcDepth = projectedDistance.z / projectedDistance.w;
 
-  constexpr float visualizationDistance = 2.0f;
-  const glm::vec4 projectedDistance =
-      projection * glm::vec4(0.0f, 0.0f, -visualizationDistance, 1.0f);
-  const float farNdcDepth = projectedDistance.z / projectedDistance.w;
+    const std::array<glm::vec4, 8> ndcCorners = {
+        glm::vec4{-1.0f, -1.0f, 0.0f, 1.0f},
+        glm::vec4{1.0f, -1.0f, 0.0f, 1.0f},
+        glm::vec4{1.0f, 1.0f, 0.0f, 1.0f},
+        glm::vec4{-1.0f, 1.0f, 0.0f, 1.0f},
+        glm::vec4{-1.0f, -1.0f, farNdcDepth, 1.0f},
+        glm::vec4{1.0f, -1.0f, farNdcDepth, 1.0f},
+        glm::vec4{1.0f, 1.0f, farNdcDepth, 1.0f},
+        glm::vec4{-1.0f, 1.0f, farNdcDepth, 1.0f},
+    };
 
-  const std::array<glm::vec4, 8> ndcCorners = {
-      glm::vec4{-1.0f, -1.0f, 0.0f, 1.0f},
-      glm::vec4{1.0f, -1.0f, 0.0f, 1.0f},
-      glm::vec4{1.0f, 1.0f, 0.0f, 1.0f},
-      glm::vec4{-1.0f, 1.0f, 0.0f, 1.0f},
-      glm::vec4{-1.0f, -1.0f, farNdcDepth, 1.0f},
-      glm::vec4{1.0f, -1.0f, farNdcDepth, 1.0f},
-      glm::vec4{1.0f, 1.0f, farNdcDepth, 1.0f},
-      glm::vec4{-1.0f, 1.0f, farNdcDepth, 1.0f},
-  };
+    std::array<glm::vec3, 8> corners;
+    for (size_t i = 0; i < corners.size(); ++i) {
+      const glm::vec4 world = inverseViewProjection * ndcCorners[i];
+      corners[i] = glm::vec3(world) / world.w;
+    }
 
-  std::array<glm::vec3, 8> corners;
-  for (size_t i = 0; i < corners.size(); ++i) {
-    const glm::vec4 world = inverseViewProjection * ndcCorners[i];
-    corners[i] = glm::vec3(world) / world.w;
+    constexpr uint32_t edges[][2] = {
+        {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+        {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
+    };
+
+    debugLines.reserve(debugLines.size() + std::size(edges) * 2);
+
+    for (const auto &[a, b] : edges) {
+      debugLines.push_back({.Position = corners[a], .Color = color});
+      debugLines.push_back({.Position = corners[b], .Color = color});
+    }
   }
 
-  constexpr uint32_t edges[][2] = {
-      {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
-      {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
-  };
+  // Directional Light Debug
+  auto *directionalLight =
+      (*entityIt)->GetComponent<DirectionalLightComponent>();
+  if (directionalLight) {
+    auto *transform = (*entityIt)->GetComponent<TransformComponent>();
+    const glm::vec3 origin = transform->GetPosition();
+    const glm::vec3 direction = glm::normalize(
+        transform->GetRotation() * glm::vec3(0.0f, 0.0f, -1.0f));
 
-  constexpr glm::vec4 color{1.0f, 1.0f, 0.0f, 1.0f};
-  debugLines.reserve(debugLines.size() + std::size(edges) * 2);
+    const glm::vec3 reference =
+        std::abs(glm::dot(direction, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
+            ? glm::vec3(1.0f, 0.0f, 0.0f)
+            : glm::vec3(0.0f, 1.0f, 0.0f);
+    const glm::vec3 right = glm::normalize(glm::cross(direction, reference));
+    const glm::vec3 up = glm::normalize(glm::cross(right, direction));
 
-  for (const auto &[a, b] : edges) {
-    debugLines.push_back({.Position = corners[a], .Color = color});
-    debugLines.push_back({.Position = corners[b], .Color = color});
+    constexpr float discRadius = 0.35f;
+    constexpr float rayOffset = 0.28f;
+    constexpr float rayLength = 1.5f;
+    constexpr float arrowLength = 0.24f;
+    constexpr float arrowWidth = 0.1f;
+
+    AppendCircle(debugLines, origin, right, up, discRadius, 24, color);
+
+    constexpr uint32_t sunRayCount = 8;
+    for (uint32_t i = 0; i < sunRayCount; ++i) {
+      const float angle = 2.0f * M_PI * i / sunRayCount;
+      const glm::vec3 radialDirection =
+          right * std::cos(angle) + up * std::sin(angle);
+
+      debugLines.push_back({origin + radialDirection * discRadius, color});
+      debugLines.push_back(
+          {origin + radialDirection * (discRadius + 0.15f), color});
+    }
+
+    const std::array<glm::vec3, 5> rayOffsets = {
+        glm::vec3(0.0f), right * rayOffset, -right * rayOffset,
+        up * rayOffset,  -up * rayOffset,
+    };
+
+    for (const glm::vec3 &offset : rayOffsets) {
+      const glm::vec3 rayStart = origin + offset;
+      const glm::vec3 rayEnd = rayStart + direction * rayLength;
+      const glm::vec3 arrowBase = rayEnd - direction * arrowLength;
+
+      debugLines.push_back({rayStart, color});
+      debugLines.push_back({rayEnd, color});
+
+      debugLines.push_back({rayEnd, color});
+      debugLines.push_back({arrowBase + right * arrowWidth, color});
+      debugLines.push_back({rayEnd, color});
+      debugLines.push_back({arrowBase - right * arrowWidth, color});
+      debugLines.push_back({rayEnd, color});
+      debugLines.push_back({arrowBase + up * arrowWidth, color});
+      debugLines.push_back({rayEnd, color});
+      debugLines.push_back({arrowBase - up * arrowWidth, color});
+    }
+  }
+
+  // Point Light Debug
+  auto *pointLight = (*entityIt)->GetComponent<PointLightComponent>();
+  if (pointLight) {
+    auto *transform = (*entityIt)->GetComponent<TransformComponent>();
+    AppendCircle(debugLines, transform->GetPosition(), {1.0f, 0.0f, 0.0f},
+                 {0.0f, 1.0f, 0.0f}, pointLight->GetRange(), 32, color);
+
+    AppendCircle(debugLines, transform->GetPosition(), {1.0f, 0.0f, 0.0f},
+                 {0.0f, 0.0f, 1.0f}, pointLight->GetRange(), 32, color);
+
+    AppendCircle(debugLines, transform->GetPosition(), {0.0f, 1.0f, 0.0f},
+                 {0.0f, 0.0f, 1.0f}, pointLight->GetRange(), 32, color);
+  }
+
+  // Spot Light Debug
+  auto *spotLight = (*entityIt)->GetComponent<SpotLightComponent>();
+  if (spotLight) {
+    auto *transform = (*entityIt)->GetComponent<TransformComponent>();
+    glm::vec3 direction =
+        glm::normalize(transform->GetRotation() * glm::vec3(0.0f, -1.0f, 0.0f));
+
+    glm::vec3 reference =
+        std::abs(glm::dot(direction, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
+            ? glm::vec3(1.0f, 0.0f, 0.0f)
+            : glm::vec3(0.0f, 1.0f, 0.0f);
+
+    glm::vec3 right = glm::normalize(glm::cross(direction, reference));
+    glm::vec3 up = glm::normalize(glm::cross(right, direction));
+
+    const glm::vec3 apex = transform->GetPosition();
+    const float range = spotLight->GetRange();
+    const float innerAngle =
+        glm::radians(spotLight->GetInnerConeAngleDegrees());
+    const float outerAngle =
+        glm::radians(spotLight->GetOuterConeAngleDegrees());
+
+    const glm::vec3 innerCenter =
+        apex + direction * (range * std::cos(innerAngle));
+    const glm::vec3 outerCenter =
+        apex + direction * (range * std::cos(outerAngle));
+    const float innerRadius = range * std::sin(innerAngle);
+    const float outerRadius = range * std::sin(outerAngle);
+
+    AppendCircle(debugLines, innerCenter, right, up, innerRadius, 32, color);
+    AppendCircle(debugLines, outerCenter, right, up, outerRadius, 32, color);
+
+    for (uint32_t i = 0; i < 8; ++i) {
+      float angleRad = i * 2 * M_PI / 8;
+      glm::vec3 rimPoint =
+          outerCenter + right * std::cos(angleRad) * outerRadius +
+          up * std::sin(angleRad) * outerRadius;
+
+      debugLines.push_back({apex, color});
+      debugLines.push_back({rimPoint, color});
+    }
+
+    debugLines.push_back({apex, {spotLight->GetColor(), 1.0f}});
+    debugLines.push_back(
+        {apex + direction * range, {spotLight->GetColor(), 1.0f}});
   }
 }
 
@@ -318,5 +441,26 @@ void EditorSystem::DrawTransformGizmos(Entity *entity,
   transform->SetPosition(position);
   transform->SetRotation(glm::normalize(rotation));
   transform->SetScale(scale);
+}
+
+void EditorSystem::AppendCircle(std::vector<DebugLineVertex> &debugLines,
+                                const glm::vec3 &center, const glm::vec3 &axisA,
+                                const glm::vec3 &axisB, float radius,
+                                uint32_t segmentCount,
+                                const glm::vec4 &color) const {
+  constexpr float TWO_PI = 2 * M_PI;
+
+  for (uint32_t i = 0; i < segmentCount; ++i) {
+    float angle0 = TWO_PI * i / segmentCount;
+    float angle1 = TWO_PI * (i + 1) / segmentCount;
+
+    glm::vec3 point0 =
+        center + radius * (cos(angle0) * axisA + sin(angle0) * axisB);
+    glm::vec3 point1 =
+        center + radius * (cos(angle1) * axisA + sin(angle1) * axisB);
+
+    debugLines.push_back({point0, color});
+    debugLines.push_back({point1, color});
+  }
 }
 } // namespace Inferno

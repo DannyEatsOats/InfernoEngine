@@ -277,7 +277,8 @@ void Engine::BuildRenderWorld() {
     }
 
     if (spotLight) {
-        direction = glm::normalize(transform->GetRotation() * glm::vec3(0.0f, -1.0f, 0.0f));
+      direction = glm::normalize(transform->GetRotation() *
+                                 glm::vec3(0.0f, -1.0f, 0.0f));
 
       const float innerConeCos =
           glm::cos(glm::radians(spotLight->GetInnerConeAngleDegrees()));
@@ -290,7 +291,9 @@ void Engine::BuildRenderWorld() {
           .DirectionInnerConeCos = glm::vec4(direction, innerConeCos),
           .ColorIntensity =
               glm::vec4(spotLight->GetColor(), spotLight->GetIntensity()),
-          .OuterConeCos = glm::vec4(outerConeCos, 0.0f, 0.0f, 0.0f),
+          .OuterConeCos = glm::vec4(outerConeCos,
+                                   spotLight->GetConeFalloffExponent(), 0.0f,
+                                   0.0f),
       });
     }
 

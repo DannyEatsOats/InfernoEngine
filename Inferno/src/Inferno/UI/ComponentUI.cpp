@@ -168,6 +168,7 @@ void UI::DrawSpotLightComponent(SpotLightComponent *light) {
     float range = light->GetRange();
     float innerAngle = light->GetInnerConeAngleDegrees();
     float outerAngle = light->GetOuterConeAngleDegrees();
+    float coneFalloffExponent = light->GetConeFalloffExponent();
 
     if (ImGui::ColorEdit3("Color", glm::value_ptr(color))) {
       light->SetColor(color);
@@ -189,6 +190,11 @@ void UI::DrawSpotLightComponent(SpotLightComponent *light) {
     if (ImGui::SliderFloat("Outer Angle", &outerAngle, innerAngle, 89.0f,
                            "%.1f deg")) {
       light->SetOuterConeAngleDegrees(outerAngle);
+    }
+
+    if (ImGui::DragFloat("Cone Falloff", &coneFalloffExponent, 0.05f, 0.1f,
+                         8.0f, "%.2f")) {
+      light->SetConeFalloffExponent(coneFalloffExponent);
     }
   }
 

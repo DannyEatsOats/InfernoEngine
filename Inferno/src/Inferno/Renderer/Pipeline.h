@@ -11,7 +11,9 @@ struct PipelineDescription {
   VkVertexInputBindingDescription VertexBinding{};
   std::vector<VkVertexInputAttributeDescription> VertexAttributes{};
 
+  VkPolygonMode PolygonMode = VK_POLYGON_MODE_FILL;
   VkCullModeFlags CullMode = VK_CULL_MODE_BACK_BIT;
+  float LineWidth = 1.0f;
 
   VkBool32 DepthTest = VK_TRUE;
   VkBool32 DepthWrite = VK_TRUE;

@@ -2,6 +2,7 @@
 
 #include "Inferno/Core/Memory.h"
 #include "Inferno/Renderer/Camera.h"
+#include "Inferno/Renderer/Material/MaterialInstance.h"
 #include "Inferno/Renderer/Texture.h"
 #include "Inferno/Utils/DeltaTime.h"
 #include "glm/ext/matrix_float4x4.hpp"
@@ -139,21 +140,30 @@ public:
     SetRoughness(roughness);
   }
 
-  float GetMetallic() const { return m_Metallic; }
-  float GetRoughness() const { return m_Roughness; }
+  explicit MaterialComponent(const MaterialTemplate &materialTemplate);
+  explicit MaterialComponent(MaterialInstance materialInstance);
 
-  void SetMetallic(float metallic) {
-    m_Metallic = glm::clamp(metallic, 0.0f, 1.0f);
+  float GetMetallic() const;
+  float GetRoughness() const;
+
+  MaterialInstance *GetMaterialInstance() { return m_MaterialInstance.get(); }
+  const MaterialInstance *GetMaterialInstance() const {
+    return m_MaterialInstance.get();
   }
-  void SetRoughness(float roughness) {
-    m_Roughness = glm::clamp(roughness, 0.0f, 1.0f);
-  }
+
+  void SetMetallic(float metallic);
+  void SetRoughness(float roughness);
+  void SetMaterialInstance(MaterialInstance materialInstance);
+  void EnsureMaterialInstance(const MaterialTemplate &materialTemplate);
 
   Scope<Component> Clone() override;
 
 private:
+  void SyncLegacyParametersFromInstance();
+
   float m_Metallic = 0.0f;
   float m_Roughness = 0.7f;
+  Scope<MaterialInstance> m_MaterialInstance;
 };
 
 // -------- DIRECTIONAL LIGHT COMPONENT --------
@@ -161,15 +171,41 @@ class DirectionalLightComponent : public Component {
 public:
   const glm::vec3 &GetColor() const { return m_Color; }
   float GetIntensity() const { return m_Intensity; }
+  bool GetCastShadows() const { return m_CastShadows; }
+  float GetShadowDistance() const { return m_ShadowDistance; }
+  float GetShadowBias() const { return m_ShadowBias; }
+  float GetShadowNormalBias() const { return m_ShadowNormalBias; }
+  int32_t GetShadowFilterRadius() const { return m_ShadowFilterRadius; }
+  float GetShadowStrength() const { return m_ShadowStrength; }
 
   void SetColor(const glm::vec3 &color) { m_Color = color; }
   void SetIntensity(float intensity) { m_Intensity = intensity; }
+  void SetCastShadows(bool castShadows) { m_CastShadows = castShadows; }
+  void SetShadowDistance(float distance) {
+    m_ShadowDistance = glm::max(distance, 1.0f);
+  }
+  void SetShadowBias(float bias) { m_ShadowBias = glm::max(bias, 0.0f); }
+  void SetShadowNormalBias(float bias) {
+    m_ShadowNormalBias = glm::max(bias, 0.0f);
+  }
+  void SetShadowFilterRadius(int32_t radius) {
+    m_ShadowFilterRadius = glm::clamp(radius, 0, 3);
+  }
+  void SetShadowStrength(float strength) {
+    m_ShadowStrength = glm::clamp(strength, 0.0f, 1.0f);
+  }
 
   Scope<Component> Clone() override;
 
 private:
   glm::vec3 m_Color{1.0f};
   float m_Intensity = 1.0f;
+  bool m_CastShadows = true;
+  float m_ShadowDistance = 35.0f;
+  float m_ShadowBias = 0.0006f;
+  float m_ShadowNormalBias = 0.0025f;
+  int32_t m_ShadowFilterRadius = 1;
+  float m_ShadowStrength = 1.0f;
 };
 
 // -------- POINT LIGHT COMPONENT --------
@@ -178,10 +214,30 @@ public:
   const glm::vec3 &GetColor() const { return m_Color; }
   float GetIntensity() const { return m_Intensity; }
   float GetRange() const { return m_Range; }
+  float GetSourceRadius() const { return m_SourceRadius; }
+  bool GetCastShadows() const { return m_CastShadows; }
+  float GetShadowBias() const { return m_ShadowBias; }
+  float GetShadowNormalBias() const { return m_ShadowNormalBias; }
+  int32_t GetShadowFilterRadius() const { return m_ShadowFilterRadius; }
+  float GetShadowStrength() const { return m_ShadowStrength; }
 
   void SetColor(const glm::vec3 &color) { m_Color = color; }
   void SetIntensity(float intensity) { m_Intensity = intensity; }
   void SetRange(float range) { m_Range = range; }
+  void SetSourceRadius(float radius) {
+    m_SourceRadius = glm::max(radius, 0.0f);
+  }
+  void SetCastShadows(bool castShadows) { m_CastShadows = castShadows; }
+  void SetShadowBias(float bias) { m_ShadowBias = glm::max(bias, 0.0f); }
+  void SetShadowNormalBias(float bias) {
+    m_ShadowNormalBias = glm::max(bias, 0.0f);
+  }
+  void SetShadowFilterRadius(int32_t radius) {
+    m_ShadowFilterRadius = glm::clamp(radius, 0, 3);
+  }
+  void SetShadowStrength(float strength) {
+    m_ShadowStrength = glm::clamp(strength, 0.0f, 1.0f);
+  }
 
   Scope<Component> Clone() override;
 
@@ -189,6 +245,12 @@ private:
   glm::vec3 m_Color{1.0f};
   float m_Intensity = 1.0f;
   float m_Range = 2.0f;
+  float m_SourceRadius = 0.1f;
+  bool m_CastShadows = false;
+  float m_ShadowBias = 0.005f;
+  float m_ShadowNormalBias = 0.02f;
+  int32_t m_ShadowFilterRadius = 1;
+  float m_ShadowStrength = 1.0f;
 };
 
 // -------- SPOT LIGHT COMPONENT --------
@@ -197,13 +259,22 @@ public:
   const glm::vec3 &GetColor() const { return m_Color; }
   float GetIntensity() const { return m_Intensity; }
   float GetRange() const { return m_Range; }
+  float GetSourceRadius() const { return m_SourceRadius; }
   float GetInnerConeAngleDegrees() const { return m_InnerConeAngleDegrees; }
   float GetOuterConeAngleDegrees() const { return m_OuterConeAngleDegrees; }
   float GetConeFalloffExponent() const { return m_ConeFalloffExponent; }
+  bool GetCastShadows() const { return m_CastShadows; }
+  float GetShadowBias() const { return m_ShadowBias; }
+  float GetShadowNormalBias() const { return m_ShadowNormalBias; }
+  int32_t GetShadowFilterRadius() const { return m_ShadowFilterRadius; }
+  float GetShadowStrength() const { return m_ShadowStrength; }
 
   void SetColor(const glm::vec3 &color) { m_Color = color; }
   void SetIntensity(float intensity) { m_Intensity = intensity; }
   void SetRange(float range) { m_Range = range; }
+  void SetSourceRadius(float radius) {
+    m_SourceRadius = glm::max(radius, 0.0f);
+  }
   void SetInnerConeAngleDegrees(float angle) {
     m_InnerConeAngleDegrees = angle;
   }
@@ -213,6 +284,17 @@ public:
   void SetConeFalloffExponent(float exponent) {
     m_ConeFalloffExponent = exponent;
   }
+  void SetCastShadows(bool castShadows) { m_CastShadows = castShadows; }
+  void SetShadowBias(float bias) { m_ShadowBias = glm::max(bias, 0.0f); }
+  void SetShadowNormalBias(float bias) {
+    m_ShadowNormalBias = glm::max(bias, 0.0f);
+  }
+  void SetShadowFilterRadius(int32_t radius) {
+    m_ShadowFilterRadius = glm::clamp(radius, 0, 3);
+  }
+  void SetShadowStrength(float strength) {
+    m_ShadowStrength = glm::clamp(strength, 0.0f, 1.0f);
+  }
 
   Scope<Component> Clone() override;
 
@@ -220,9 +302,15 @@ private:
   glm::vec3 m_Color{1.0f};
   float m_Intensity = 1.0f;
   float m_Range = 2.0f;
+  float m_SourceRadius = 0.1f;
   float m_InnerConeAngleDegrees = 20.0f;
   float m_OuterConeAngleDegrees = 30.0f;
   float m_ConeFalloffExponent = 1.0f;
+  bool m_CastShadows = false;
+  float m_ShadowBias = 0.001f;
+  float m_ShadowNormalBias = 0.005f;
+  int32_t m_ShadowFilterRadius = 1;
+  float m_ShadowStrength = 1.0f;
 };
 
 // -------- MESH COMPONENT --------
@@ -240,6 +328,7 @@ public:
   const Mesh *GetMesh() const { return m_Mesh; }
   // Material *GetMaterial() const { return m_Material; }
   Texture *GetTexture() { return m_Texture; }
+  const Texture *GetTexture() const { return m_Texture; }
 
   virtual void Render() override;
 

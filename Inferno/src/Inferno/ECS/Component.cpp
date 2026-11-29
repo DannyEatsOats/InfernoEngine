@@ -17,12 +17,7 @@ namespace Inferno {
 size_t ComponentTypeIDSystem::s_NextTypeID = 0;
 
 // -------- COMPONENT BASE --------
-Component::~Component() {
-  if (m_State != State::Destroyed) {
-    OnDestroy();
-    m_State = State::Destroyed;
-  }
-}
+Component::~Component() = default;
 
 void Component::Initialize() {
   if (m_State == State::Uninitialized) {
@@ -117,7 +112,83 @@ Scope<Component> ColorComponent::Clone() {
 }
 
 // -------- MATERIAL COMPONENT --------
+MaterialComponent::MaterialComponent(const MaterialTemplate &materialTemplate)
+    : MaterialComponent(MaterialInstance(materialTemplate)) {}
+
+MaterialComponent::MaterialComponent(MaterialInstance materialInstance)
+    : m_MaterialInstance(
+          MakeScope<MaterialInstance>(std::move(materialInstance))) {
+  SyncLegacyParametersFromInstance();
+}
+
+float MaterialComponent::GetMetallic() const {
+  if (m_MaterialInstance) {
+    const auto *metallic = m_MaterialInstance->GetParameter("Metallic");
+    if (metallic && std::holds_alternative<float>(*metallic)) {
+      return std::get<float>(*metallic);
+    }
+  }
+
+  return m_Metallic;
+}
+
+float MaterialComponent::GetRoughness() const {
+  if (m_MaterialInstance) {
+    const auto *roughness = m_MaterialInstance->GetParameter("Roughness");
+    if (roughness && std::holds_alternative<float>(*roughness)) {
+      return std::get<float>(*roughness);
+    }
+  }
+
+  return m_Roughness;
+}
+
+void MaterialComponent::SetMetallic(float metallic) {
+  m_Metallic = glm::clamp(metallic, 0.0f, 1.0f);
+  if (m_MaterialInstance) {
+    m_MaterialInstance->SetParameter("Metallic", m_Metallic);
+  }
+}
+
+void MaterialComponent::SetRoughness(float roughness) {
+  m_Roughness = glm::clamp(roughness, 0.0f, 1.0f);
+  if (m_MaterialInstance) {
+    m_MaterialInstance->SetParameter("Roughness", m_Roughness);
+  }
+}
+
+void MaterialComponent::SetMaterialInstance(MaterialInstance materialInstance) {
+  m_MaterialInstance = MakeScope<MaterialInstance>(std::move(materialInstance));
+  SyncLegacyParametersFromInstance();
+}
+
+void MaterialComponent::EnsureMaterialInstance(
+    const MaterialTemplate &materialTemplate) {
+  if (m_MaterialInstance) {
+    return;
+  }
+
+  const float legacyMetallic = m_Metallic;
+  const float legacyRoughness = m_Roughness;
+  m_MaterialInstance = MakeScope<MaterialInstance>(materialTemplate);
+  m_MaterialInstance->SetParameter("Metallic", legacyMetallic);
+  m_MaterialInstance->SetParameter("Roughness", legacyRoughness);
+}
+
+void MaterialComponent::SyncLegacyParametersFromInstance() {
+  if (!m_MaterialInstance) {
+    return;
+  }
+
+  m_Metallic = GetMetallic();
+  m_Roughness = GetRoughness();
+}
+
 Scope<Component> MaterialComponent::Clone() {
+  if (m_MaterialInstance) {
+    return MakeScope<MaterialComponent>(*m_MaterialInstance);
+  }
+
   return MakeScope<MaterialComponent>(m_Metallic, m_Roughness);
 }
 
@@ -128,6 +199,12 @@ Scope<Component> DirectionalLightComponent::Clone() {
 
   cloned->m_Color = m_Color;
   cloned->m_Intensity = m_Intensity;
+  cloned->m_CastShadows = m_CastShadows;
+  cloned->m_ShadowDistance = m_ShadowDistance;
+  cloned->m_ShadowBias = m_ShadowBias;
+  cloned->m_ShadowNormalBias = m_ShadowNormalBias;
+  cloned->m_ShadowFilterRadius = m_ShadowFilterRadius;
+  cloned->m_ShadowStrength = m_ShadowStrength;
 
   return cloned;
 }
@@ -139,6 +216,12 @@ Scope<Component> PointLightComponent::Clone() {
   cloned->m_Color = m_Color;
   cloned->m_Intensity = m_Intensity;
   cloned->m_Range = m_Range;
+  cloned->m_SourceRadius = m_SourceRadius;
+  cloned->m_CastShadows = m_CastShadows;
+  cloned->m_ShadowBias = m_ShadowBias;
+  cloned->m_ShadowNormalBias = m_ShadowNormalBias;
+  cloned->m_ShadowFilterRadius = m_ShadowFilterRadius;
+  cloned->m_ShadowStrength = m_ShadowStrength;
 
   return cloned;
 }
@@ -150,9 +233,15 @@ Scope<Component> SpotLightComponent::Clone() {
   cloned->m_Color = m_Color;
   cloned->m_Intensity = m_Intensity;
   cloned->m_Range = m_Range;
+  cloned->m_SourceRadius = m_SourceRadius;
   cloned->m_InnerConeAngleDegrees = m_InnerConeAngleDegrees;
   cloned->m_OuterConeAngleDegrees = m_OuterConeAngleDegrees;
   cloned->m_ConeFalloffExponent = m_ConeFalloffExponent;
+  cloned->m_CastShadows = m_CastShadows;
+  cloned->m_ShadowBias = m_ShadowBias;
+  cloned->m_ShadowNormalBias = m_ShadowNormalBias;
+  cloned->m_ShadowFilterRadius = m_ShadowFilterRadius;
+  cloned->m_ShadowStrength = m_ShadowStrength;
 
   return cloned;
 }

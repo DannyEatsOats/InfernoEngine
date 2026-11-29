@@ -6,12 +6,15 @@
 #include "Inferno/Events/Input.h"
 #include "Inferno/Events/KeyCodes.h"
 #include "Inferno/Events/KeyEvent.h"
+#include "Inferno/Renderer/Material/BuiltInMaterialTemplates.h"
 #include "Inferno/Renderer/Renderer.h"
 #include "Inferno/Tools/EditorSystem.h"
 #include "Inferno/Utils/DeltaTime.h"
 #include "Log.h"
 
+#include <algorithm>
 #include <glm/geometric.hpp>
+#include <glm/matrix.hpp>
 #include <glm/trigonometric.hpp>
 #include <tracy/Tracy.hpp>
 
@@ -130,6 +133,9 @@ void Engine::Run() {
         break;
       }
 
+      m_RenderTime += deltaTime.GetSeconds();
+      m_RenderView.Time = m_RenderTime;
+
       if (m_ActiveScene) {
         BuildRenderWorld();
         m_Renderer->Render(m_RenderWorld, m_RenderView);
@@ -152,6 +158,13 @@ void Engine::OnEvent(Event &event) {
       [this](WindowResizeEvent &event) { return this->OnWindowResize(event); });
 
   dispatcher.Dispatch<KeyPressedEvent>([this](KeyPressedEvent &event) {
+    if (m_RuntimeMode == RuntimeMode::EDITOR && m_ActiveScene &&
+        event.GetKeyCode() == ENGINE_KEY_S &&
+        Input::IsKeyDown(ENGINE_KEY_LEFT_CONTROL)) {
+      m_ActiveScene->SaveScene();
+      return true;
+    }
+
     if (event.GetKeyCode() == ENGINE_KEY_F12) {
       switch (m_RuntimeMode) {
       case Inferno::RuntimeMode::EDITOR:
@@ -214,6 +227,7 @@ void Engine::GAME_Update(DeltaTime deltaTime) {
   }
 
   m_ActiveScene->OnUpdate(deltaTime);
+  m_ActiveScene->UpdateComponents(deltaTime);
 
   // Safe null checks for game camera during gameplay
   if (auto activeCamera = m_ActiveScene->GetActiveCamera()) {
@@ -234,13 +248,15 @@ void Engine::GAME_Update(DeltaTime deltaTime) {
 void Engine::BuildRenderWorld() {
   ZoneScopedN("Build Render World");
 
-  m_RenderWorld.Objects.clear();
+  m_RenderWorld.OpaqueObjects.clear();
+  m_RenderWorld.TransparentObjects.clear();
   m_RenderWorld.DirectionalLights.clear();
   m_RenderWorld.PointLights.clear();
   m_RenderWorld.SpotLights.clear();
 
   const auto &entities = m_ActiveScene->GetEntities();
-  m_RenderWorld.Objects.reserve(entities.size());
+  m_RenderWorld.OpaqueObjects.reserve(entities.size());
+  m_RenderWorld.TransparentObjects.reserve(entities.size());
   m_RenderWorld.DirectionalLights.reserve(entities.size());
   m_RenderWorld.PointLights.reserve(entities.size());
   m_RenderWorld.SpotLights.reserve(entities.size());
@@ -264,6 +280,14 @@ void Engine::BuildRenderWorld() {
           .Direction = glm::vec4(direction, 0.0f),
           .ColorIntensity = glm::vec4(directionalLight->GetColor(),
                                       directionalLight->GetIntensity()),
+          .ShadowSettings =
+              glm::vec4(directionalLight->GetCastShadows() ? 1.0f : 0.0f,
+                        directionalLight->GetShadowDistance(),
+                        directionalLight->GetShadowBias(),
+                        directionalLight->GetShadowNormalBias()),
+          .ShadowFilterSettings =
+              glm::vec4(directionalLight->GetShadowFilterRadius(),
+                        directionalLight->GetShadowStrength(), 0.0f, 0.0f),
       });
     }
 
@@ -273,6 +297,13 @@ void Engine::BuildRenderWorld() {
               glm::vec4(transform->GetPosition(), pointLight->GetRange()),
           .ColorIntensity =
               glm::vec4(pointLight->GetColor(), pointLight->GetIntensity()),
+          .Shape = glm::vec4(pointLight->GetSourceRadius(), 0.0f, 0.0f, 0.0f),
+          .ShadowSettings = glm::vec4(
+              pointLight->GetCastShadows() ? 1.0f : 0.0f, -1.0f,
+              pointLight->GetShadowBias(), pointLight->GetShadowNormalBias()),
+          .ShadowFilterSettings =
+              glm::vec4(pointLight->GetShadowFilterRadius(),
+                        pointLight->GetShadowStrength(), 0.0f, 0.0f),
       });
     }
 
@@ -291,9 +322,15 @@ void Engine::BuildRenderWorld() {
           .DirectionInnerConeCos = glm::vec4(direction, innerConeCos),
           .ColorIntensity =
               glm::vec4(spotLight->GetColor(), spotLight->GetIntensity()),
-          .OuterConeCos = glm::vec4(outerConeCos,
-                                   spotLight->GetConeFalloffExponent(), 0.0f,
-                                   0.0f),
+          .OuterConeCos =
+              glm::vec4(outerConeCos, spotLight->GetConeFalloffExponent(),
+                        spotLight->GetSourceRadius(), 0.0f),
+          .ShadowSettings = glm::vec4(spotLight->GetCastShadows() ? 1.0f : 0.0f,
+                                      -1.0f, spotLight->GetShadowBias(),
+                                      spotLight->GetShadowNormalBias()),
+          .ShadowFilterSettings =
+              glm::vec4(spotLight->GetShadowFilterRadius(),
+                        spotLight->GetShadowStrength(), 0.0f, 0.0f),
       });
     }
 
@@ -306,6 +343,17 @@ void Engine::BuildRenderWorld() {
     auto *colorComponent = entity->GetComponent<ColorComponent>();
     auto *materialComponent = entity->GetComponent<MaterialComponent>();
 
+    if (materialComponent && !materialComponent->GetMaterialInstance()) {
+      const MaterialTemplate *standardTemplate =
+          m_ResourceManager->GetMaterialTemplateRegistry().Find(
+              BuiltInMaterialTemplates::StandardPBRName);
+      if (!standardTemplate) {
+        throw std::runtime_error(
+            "StandardPBR material template is not registered");
+      }
+      materialComponent->EnsureMaterialInstance(*standardTemplate);
+    }
+
     if (!mesh)
       continue;
 
@@ -316,18 +364,40 @@ void Engine::BuildRenderWorld() {
     if (!texture)
       continue;
 
-    m_RenderWorld.Objects.push_back({
+    RenderObject renderObject{
         .Transform = transform->GetTransformmatrix(),
         .Color = colorComponent ? colorComponent->GetColor() : glm::vec4(1.0f),
-        .Metallic =
-            materialComponent ? materialComponent->GetMetallic() : 0.0f,
-        .Roughness =
-            materialComponent ? materialComponent->GetRoughness() : 0.7f,
         .MeshResource = mesh,
         .TextureResource = texture,
+        .Material = materialComponent ? materialComponent->GetMaterialInstance()
+                                      : nullptr,
         .EntityID = entity->GetID(),
-    });
+    };
+
+    const MaterialInstance *material = renderObject.Material;
+    if (material && material->GetTemplate().GetRenderDomain() ==
+                        MaterialRenderDomain::ForwardTransparent) {
+      m_RenderWorld.TransparentObjects.push_back(renderObject);
+    } else {
+      m_RenderWorld.OpaqueObjects.push_back(renderObject);
+    }
   }
+
+  // Conventional alpha blending is order-dependent. Keep transparent objects
+  // contiguous and draw their origins from farthest to nearest.
+  const glm::vec3 cameraPosition =
+      glm::vec3(glm::inverse(m_RenderView.Camera.View)[3]);
+  std::stable_sort(
+      m_RenderWorld.TransparentObjects.begin(),
+      m_RenderWorld.TransparentObjects.end(),
+      [&cameraPosition](const RenderObject &left, const RenderObject &right) {
+        const glm::vec3 leftOffset =
+            glm::vec3(left.Transform[3]) - cameraPosition;
+        const glm::vec3 rightOffset =
+            glm::vec3(right.Transform[3]) - cameraPosition;
+        return glm::dot(leftOffset, leftOffset) >
+               glm::dot(rightOffset, rightOffset);
+      });
 }
 
 void Engine::SwitchScene() {

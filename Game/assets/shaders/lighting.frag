@@ -10,6 +10,9 @@ layout(set = 0, binding = 2) uniform sampler2D depthTexture;
 struct PointLight {
     vec4 positionRange;
     vec4 colorIntensity;
+    vec4 shape;
+    vec4 shadowSettings;
+    vec4 shadowFilterSettings;
 };
 
 struct SpotLight {
@@ -17,6 +20,8 @@ struct SpotLight {
     vec4 directionInnerConeCos;
     vec4 colorIntensity;
     vec4 outerConeCos;
+    vec4 shadowSettings;
+    vec4 shadowFilterSettings;
 };
 
 layout(std430, set = 0, binding = 4) readonly buffer PointLightBuffer {
@@ -43,6 +48,27 @@ layout(std430, set = 0, binding = 9) readonly buffer TileSpotLightIndexBuffer {
     uint tileSpotLightIndices[];
 };
 
+layout(std140, set = 0, binding = 10) uniform DirectionalShadowData {
+    mat4 viewProjection;
+    vec4 settings;
+    vec4 filterSettings;
+} directionalShadow;
+
+layout(set = 0, binding = 11) uniform sampler2DShadow directionalShadowMap;
+
+layout(std140, set = 0, binding = 12) uniform SpotShadowData {
+    mat4 viewProjections[8];
+    vec4 settings;
+} spotShadow;
+
+layout(set = 0, binding = 13) uniform sampler2DArrayShadow spotShadowMaps;
+
+layout(std140, set = 0, binding = 14) uniform PointShadowData {
+    vec4 settings;
+} pointShadow;
+
+layout(set = 0, binding = 15) uniform samplerCubeArrayShadow pointShadowMaps;
+
 layout(push_constant) uniform Constants {
     mat4 inverseViewProjection;
     vec4 lightDirection;
@@ -61,7 +87,8 @@ vec3 ReconstructWorldPosition(float depth) {
     return worldPosition.xyz / worldPosition.w;
 }
 
-float CalculateRangeAttenuation(float distanceSquared, float range) {
+float CalculateRangeAttenuation(
+    float distanceSquared, float range, float sourceRadius) {
     if (range <= 0.0)
         return 0.0;
 
@@ -69,7 +96,10 @@ float CalculateRangeAttenuation(float distanceSquared, float range) {
     float rangeFade = clamp(
         1.0 - normalizedDistanceSquared * normalizedDistanceSquared,
         0.0, 1.0);
-    return (rangeFade * rangeFade) / max(distanceSquared, 0.01);
+    float minimumDistanceSquared = max(
+        sourceRadius * sourceRadius, 0.0001);
+    return (rangeFade * rangeFade) /
+           max(distanceSquared, minimumDistanceSquared);
 }
 
 float DistributionGGX(vec3 normal, vec3 halfVector, float roughness) {
@@ -102,6 +132,138 @@ float GeometrySmith(vec3 normal, vec3 viewDirection, vec3 lightDirection,
 vec3 FresnelSchlick(float cosine, vec3 baseReflectance) {
     float fresnelFactor = pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
     return baseReflectance + (1.0 - baseReflectance) * fresnelFactor;
+}
+
+float CalculateDirectionalShadow(
+    vec3 worldPosition, vec3 normal, vec3 surfaceToLight) {
+    if (directionalShadow.settings.x < 0.5)
+        return 1.0;
+
+    vec4 lightClip = directionalShadow.viewProjection
+                   * vec4(worldPosition, 1.0);
+    vec3 lightNdc = lightClip.xyz / lightClip.w;
+    vec2 shadowUV = lightNdc.xy * 0.5 + 0.5;
+    if (lightNdc.z <= 0.0 || lightNdc.z >= 1.0 ||
+        any(lessThan(shadowUV, vec2(0.0))) ||
+        any(greaterThan(shadowUV, vec2(1.0)))) {
+        return 1.0;
+    }
+
+    float normalSlope = 1.0 - max(dot(normal, surfaceToLight), 0.0);
+    float bias = directionalShadow.settings.z
+               + directionalShadow.settings.w * normalSlope;
+    float texelSize = directionalShadow.settings.y;
+    float visibility = 0.0;
+    float sampleCount = 0.0;
+    int filterRadius = int(clamp(
+        directionalShadow.filterSettings.x, 0.0, 3.0));
+    for (int y = -filterRadius; y <= filterRadius; ++y) {
+        for (int x = -filterRadius; x <= filterRadius; ++x) {
+            visibility += texture(
+                directionalShadowMap,
+                vec3(shadowUV + vec2(x, y) * texelSize,
+                     lightNdc.z - bias));
+            sampleCount += 1.0;
+        }
+    }
+    visibility /= sampleCount;
+    return mix(1.0, visibility,
+               clamp(directionalShadow.filterSettings.y, 0.0, 1.0));
+}
+
+float CalculateSpotShadow(SpotLight light, vec3 worldPosition,
+                          vec3 normal, vec3 surfaceToLight) {
+    int shadowSlot = int(round(light.shadowSettings.y));
+    int shadowCount = int(round(spotShadow.settings.x));
+    if (light.shadowSettings.x < 0.5 || shadowSlot < 0 ||
+        shadowSlot >= shadowCount || shadowSlot >= 8) {
+        return 1.0;
+    }
+
+    vec4 lightClip = spotShadow.viewProjections[shadowSlot]
+                   * vec4(worldPosition, 1.0);
+    if (lightClip.w <= 0.0)
+        return 1.0;
+
+    vec3 lightNdc = lightClip.xyz / lightClip.w;
+    vec2 shadowUV = lightNdc.xy * 0.5 + 0.5;
+    if (lightNdc.z <= 0.0 || lightNdc.z >= 1.0 ||
+        any(lessThan(shadowUV, vec2(0.0))) ||
+        any(greaterThan(shadowUV, vec2(1.0)))) {
+        return 1.0;
+    }
+
+    float normalSlope = 1.0 - max(dot(normal, surfaceToLight), 0.0);
+    float bias = light.shadowSettings.z
+               + light.shadowSettings.w * normalSlope;
+    float visibility = 0.0;
+    float sampleCount = 0.0;
+    int filterRadius = int(clamp(
+        light.shadowFilterSettings.x, 0.0, 3.0));
+    for (int y = -filterRadius; y <= filterRadius; ++y) {
+        for (int x = -filterRadius; x <= filterRadius; ++x) {
+            visibility += texture(
+                spotShadowMaps,
+                vec4(shadowUV + vec2(x, y) * spotShadow.settings.y,
+                     float(shadowSlot), lightNdc.z - bias));
+            sampleCount += 1.0;
+        }
+    }
+    visibility /= sampleCount;
+    return mix(1.0, visibility,
+               clamp(light.shadowFilterSettings.y, 0.0, 1.0));
+}
+
+float CalculatePointShadow(PointLight light, vec3 worldPosition,
+                           vec3 normal, vec3 surfaceToLight) {
+    int shadowSlot = int(round(light.shadowSettings.y));
+    int shadowCount = int(round(pointShadow.settings.x));
+    if (light.shadowSettings.x < 0.5 || shadowSlot < 0 ||
+        shadowSlot >= shadowCount || shadowSlot >= 4) {
+        return 1.0;
+    }
+
+    vec3 lightToSurface = worldPosition - light.positionRange.xyz;
+    float majorDistance = max(max(abs(lightToSurface.x),
+                                  abs(lightToSurface.y)),
+                              abs(lightToSurface.z));
+    float nearPlane = pointShadow.settings.z;
+    float farPlane = light.positionRange.w;
+    if (majorDistance <= nearPlane || farPlane <= nearPlane)
+        return 1.0;
+
+    float referenceDepth = farPlane / (farPlane - nearPlane)
+                         - (farPlane * nearPlane) /
+                           ((farPlane - nearPlane) * majorDistance);
+    float normalSlope = 1.0 - max(dot(normal, surfaceToLight), 0.0);
+    referenceDepth -= light.shadowSettings.z
+                    + light.shadowSettings.w * normalSlope;
+
+    vec3 sampleDirection = normalize(lightToSurface);
+    vec3 helper = abs(sampleDirection.y) < 0.99
+                ? vec3(0.0, 1.0, 0.0)
+                : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(helper, sampleDirection));
+    vec3 bitangent = cross(sampleDirection, tangent);
+    float texelAngle = 2.0 * pointShadow.settings.y;
+    int filterRadius = int(clamp(
+        light.shadowFilterSettings.x, 0.0, 3.0));
+    float visibility = 0.0;
+    float sampleCount = 0.0;
+    for (int y = -filterRadius; y <= filterRadius; ++y) {
+        for (int x = -filterRadius; x <= filterRadius; ++x) {
+            vec3 offsetDirection = normalize(
+                sampleDirection +
+                (tangent * float(x) + bitangent * float(y)) * texelAngle);
+            visibility += texture(
+                pointShadowMaps,
+                vec4(offsetDirection, float(shadowSlot)), referenceDepth);
+            sampleCount += 1.0;
+        }
+    }
+    visibility /= sampleCount;
+    return mix(1.0, visibility,
+               clamp(light.shadowFilterSettings.y, 0.0, 1.0));
 }
 
 vec3 EvaluateDirectLight(vec3 albedo, float metallic, float roughness,
@@ -168,7 +330,9 @@ void main() {
         vec3 surfaceToLight = normalize(-push.lightDirection.xyz);
         vec3 radiance =
             push.lightColorIntensity.rgb * push.lightColorIntensity.a;
-        lighting += EvaluateDirectLight(
+        float shadow = CalculateDirectionalShadow(
+            worldPosition, normal, surfaceToLight);
+        lighting += shadow * EvaluateDirectLight(
             albedo, metallic, roughness, normal, viewDirection,
             surfaceToLight, radiance);
     }
@@ -188,10 +352,12 @@ void main() {
         vec3 surfaceToLight =
             toLight * inversesqrt(max(distanceSquared, 0.0001));
         float attenuation = CalculateRangeAttenuation(
-            distanceSquared, light.positionRange.w);
+            distanceSquared, light.positionRange.w, light.shape.x);
         vec3 radiance = light.colorIntensity.rgb *
                         light.colorIntensity.a * attenuation;
-        lighting += EvaluateDirectLight(
+        float shadow = CalculatePointShadow(
+            light, worldPosition, normal, surfaceToLight);
+        lighting += shadow * EvaluateDirectLight(
             albedo, metallic, roughness, normal, viewDirection,
             surfaceToLight, radiance);
     }
@@ -222,11 +388,13 @@ void main() {
         float coneAttenuation = pow(coneFactor, coneFalloffExponent);
 
         float rangeAttenuation = CalculateRangeAttenuation(
-            distanceSquared, light.positionRange.w);
+            distanceSquared, light.positionRange.w, light.outerConeCos.z);
         vec3 radiance = light.colorIntensity.rgb *
                         light.colorIntensity.a *
                         rangeAttenuation * coneAttenuation;
-        lighting += EvaluateDirectLight(
+        float shadow = CalculateSpotShadow(
+            light, worldPosition, normal, surfaceToLight);
+        lighting += shadow * EvaluateDirectLight(
             albedo, metallic, roughness, normal, viewDirection,
             surfaceToLight, radiance);
     }

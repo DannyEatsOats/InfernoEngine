@@ -1,0 +1,563 @@
+{
+  "activeCamera": 1,
+  "entities": [
+    {
+      "active": true,
+      "components": {
+        "Camera": {
+          "aspect": 1.7166666984558105,
+          "far": 100.0,
+          "fieldOfView": 45.0,
+          "near": 0.10000000149011612,
+          "projection": "Perspective"
+        },
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": 1.0,
+            "z": 3.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 1,
+      "name": "MainCamera"
+    },
+    {
+      "active": true,
+      "components": {
+        "Mesh": {
+          "mesh": "kenney/Models/OBJ format/ship-pirate-large",
+          "texture": "kenney/Textures/colormap"
+        },
+        "NativeScripts": [
+          {
+            "state": {
+              "bobHeight": {
+                "type": "Float",
+                "value": 0.11999999731779099
+              },
+              "bobPeriod": {
+                "type": "Float",
+                "value": 3.4000000953674316
+              },
+              "pitchDegrees": {
+                "type": "Float",
+                "value": 2.0
+              },
+              "pitchPeriod": {
+                "type": "Float",
+                "value": 4.599999904632568
+              },
+              "rollDegrees": {
+                "type": "Float",
+                "value": 4.0
+              },
+              "rollPeriod": {
+                "type": "Float",
+                "value": 3.799999952316284
+              }
+            },
+            "type": "Game.ShipBuoyancy"
+          }
+        ],
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 0.30000001192092896,
+            "y": 0.30000001192092896,
+            "z": 0.30000001192092896
+          }
+        }
+      },
+      "id": 2,
+      "name": "ship"
+    },
+    {
+      "active": true,
+      "components": {
+        "Mesh": {
+          "mesh": "kenney/Models/OBJ format/ship-ghost",
+          "texture": "kenney/Textures/colormap"
+        },
+        "NativeScripts": [
+          {
+            "state": {
+              "bobHeight": {
+                "type": "Float",
+                "value": 0.11999999731779099
+              },
+              "bobPeriod": {
+                "type": "Float",
+                "value": 3.4000000953674316
+              },
+              "pitchDegrees": {
+                "type": "Float",
+                "value": 2.0
+              },
+              "pitchPeriod": {
+                "type": "Float",
+                "value": 4.599999904632568
+              },
+              "rollDegrees": {
+                "type": "Float",
+                "value": 4.0
+              },
+              "rollPeriod": {
+                "type": "Float",
+                "value": 3.799999952316284
+              }
+            },
+            "type": "Game.ShipBuoyancy"
+          }
+        ],
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 0.30000001192092896,
+            "y": 0.30000001192092896,
+            "z": 0.30000001192092896
+          }
+        }
+      },
+      "id": 3,
+      "name": "ship"
+    },
+    {
+      "active": true,
+      "components": {
+        "DirectionalLight": {
+          "color": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "intensity": 1.0,
+          "shadow": {
+            "bias": 0.0006000000284984708,
+            "cast": true,
+            "filterRadius": 1,
+            "normalBias": 0.0024999999441206455,
+            "strength": 1.0
+          },
+          "shadowDistance": 35.0
+        },
+        "Transform": {
+          "position": {
+            "x": -40.0,
+            "y": 20.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 4,
+      "name": "sun"
+    },
+    {
+      "active": true,
+      "components": {
+        "Mesh": {
+          "mesh": "kenney/Models/OBJ format/patch-sand-foliage",
+          "texture": "kenney/Textures/colormap"
+        },
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 5,
+      "name": "island1"
+    },
+    {
+      "active": true,
+      "components": {
+        "Mesh": {
+          "mesh": "kenney/Models/OBJ format/palm-bend",
+          "texture": "kenney/Textures/colormap"
+        },
+        "Transform": {
+          "position": {
+            "x": -6.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 6,
+      "name": "palm1"
+    },
+    {
+      "active": true,
+      "components": {
+        "Color": {
+          "value": {
+            "w": 1.0,
+            "x": 1.0,
+            "y": 0.44999998807907104,
+            "z": 0.20000000298023224
+          }
+        },
+        "Mesh": {
+          "mesh": "primitive://cube",
+          "texture": "kenney/Textures/colormap"
+        },
+        "Transform": {
+          "position": {
+            "x": 2.0,
+            "y": 0.5,
+            "z": -2.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 7,
+      "name": "Primitive Cube"
+    },
+    {
+      "active": true,
+      "components": {
+        "Mesh": {
+          "mesh": "primitive://plane/10x10",
+          "texture": "kenney/Textures/colormap"
+        },
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": -0.5,
+            "z": -2.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 6.0,
+            "y": 1.0,
+            "z": 6.0
+          }
+        }
+      },
+      "id": 8,
+      "name": "Primitive Plane 10x10"
+    },
+    {
+      "active": true,
+      "components": {
+        "Material": {
+          "parameters": {
+            "Gravity": 9.8100004196167,
+            "Metallic": 0.0,
+            "Opacity": 0.6499999761581421,
+            "RippleSettings": {
+              "w": 0.02500000037252903,
+              "x": 0.699999988079071,
+              "y": 0.2800000011920929,
+              "z": 1.0
+            },
+            "RippleSharpness": 2.0,
+            "RippleWindDirection": {
+              "x": 1.0,
+              "y": 0.25
+            },
+            "Roughness": 0.11999999731779099,
+            "Steepness": 0.6499999761581421,
+            "TimeScale": 1.0,
+            "WaterColor": {
+              "w": 1.0,
+              "x": 0.014999999664723873,
+              "y": 0.18000000715255737,
+              "z": 0.30000001192092896
+            },
+            "Wave0": {
+              "w": 0.1599999964237213,
+              "x": 1.0,
+              "y": 0.0,
+              "z": 4.0
+            },
+            "Wave1": {
+              "w": 0.09000000357627869,
+              "x": 0.800000011920929,
+              "y": 0.6000000238418579,
+              "z": 2.5
+            },
+            "Wave2": {
+              "w": 0.05000000074505806,
+              "x": -0.4000000059604645,
+              "y": 0.8999999761581421,
+              "z": 1.5
+            },
+            "Wave3": {
+              "w": 0.02500000037252903,
+              "x": -0.8999999761581421,
+              "y": -0.30000001192092896,
+              "z": 0.800000011920929
+            }
+          },
+          "template": "OceanWater"
+        },
+        "Mesh": {
+          "mesh": "primitive://plane/500x500",
+          "texture": null
+        },
+        "NativeScripts": [
+          {
+            "state": {
+              "holdDuration": {
+                "type": "Float",
+                "value": 4.0
+              },
+              "randomSeed": {
+                "type": "UInt",
+                "value": 2053976549
+              },
+              "transitionDuration": {
+                "type": "Float",
+                "value": 4.0
+              }
+            },
+            "type": "Game.WaterController"
+          }
+        ],
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": -0.3499999940395355,
+            "z": -3.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 20.0,
+            "y": 1.0,
+            "z": 20.0
+          }
+        }
+      },
+      "id": 9,
+      "name": "Ocean Water"
+    },
+    {
+      "active": true,
+      "components": {
+        "Color": {
+          "value": {
+            "w": 1.0,
+            "x": 0.25,
+            "y": 0.6000000238418579,
+            "z": 1.0
+          }
+        },
+        "Material": {
+          "parameters": {
+            "AlbedoTexture": "builtin://white",
+            "BaseColor": {
+              "w": 1.0,
+              "x": 1.0,
+              "y": 1.0,
+              "z": 1.0
+            },
+            "Metallic": 0.8500000238418579,
+            "Roughness": 0.20000000298023224
+          },
+          "template": "StandardPBR"
+        },
+        "Mesh": {
+          "mesh": "primitive://uv-sphere/32x16",
+          "texture": null
+        },
+        "Transform": {
+          "position": {
+            "x": -4.375043869018555,
+            "y": 0.5,
+            "z": -2.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 2.0,
+            "y": 2.0,
+            "z": 2.0
+          }
+        }
+      },
+      "id": 10,
+      "name": "Primitive UV Sphere 32x16"
+    },
+    {
+      "active": true,
+      "components": {
+        "SpotLight": {
+          "color": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "coneFalloff": 1.0,
+          "innerConeAngle": 20.0,
+          "intensity": 1.0,
+          "outerConeAngle": 30.0,
+          "range": 2.0,
+          "shadow": {
+            "bias": 0.0010000000474974513,
+            "cast": false,
+            "filterRadius": 1,
+            "normalBias": 0.004999999888241291,
+            "strength": 1.0
+          },
+          "sourceRadius": 0.10000000149011612
+        },
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 11,
+      "name": "SpotLight"
+    },
+    {
+      "active": true,
+      "components": {
+        "PointLight": {
+          "color": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          },
+          "intensity": 1.0,
+          "range": 2.0,
+          "shadow": {
+            "bias": 0.004999999888241291,
+            "cast": false,
+            "filterRadius": 1,
+            "normalBias": 0.019999999552965164,
+            "strength": 1.0
+          },
+          "sourceRadius": 0.10000000149011612
+        },
+        "Transform": {
+          "position": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "w": 1.0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      },
+      "id": 12,
+      "name": "PointLight"
+    }
+  ],
+  "format": "InfernoScene",
+  "name": "GameScene",
+  "version": 1
+}

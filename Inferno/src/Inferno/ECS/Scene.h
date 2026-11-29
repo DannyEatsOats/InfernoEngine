@@ -9,6 +9,7 @@
 
 namespace Inferno {
 class Engine;
+class SceneSerializer;
 
 class Scene {
 public:
@@ -58,8 +59,11 @@ public:
 
   virtual Scope<Scene> Clone() = 0;
 
-  Entity *CreateEntity(const std::string &id);
+  Entity *CreateEntity(const std::string &name,
+                       Entity::UUID uuid = Entity::NULL_UUID);
+  Entity *FindEntity(Entity::UUID uuid) const;
   const std::vector<Entity *> &GetEntities() const { return m_Entities; }
+  const std::string &GetName() const { return m_Name; }
 
   void SetEventCallback(const EventCallbackFn &callback) {
     m_CallbackFn = callback;
@@ -69,6 +73,8 @@ protected:
   void BroadcastEvent(Event &event) { m_CallbackFn(event); }
 
 private:
+  void UpdateComponents(DeltaTime deltaTime);
+
   void SetResourceManager(ResourceManager *manager) {
     m_ResourceManager = manager;
   }
@@ -82,5 +88,6 @@ protected:
   EventCallbackFn m_CallbackFn = nullptr;
 
   friend class Engine;
+  friend class SceneSerializer;
 };
 } // namespace Inferno

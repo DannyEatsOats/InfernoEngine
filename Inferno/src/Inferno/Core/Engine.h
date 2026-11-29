@@ -68,6 +68,7 @@ private:
   bool m_Running = true;
   bool m_Minimized = false;
   float m_LastFrameTime = 0.0f;
+  float m_RenderTime = 0.0f;
 
   RuntimeMode m_RuntimeMode = RuntimeMode::EDITOR;
   RenderWorld m_RenderWorld;

@@ -2,9 +2,119 @@
 #include "Inferno/ECS/Component.h"
 #include "glm/gtc/type_ptr.hpp"
 #include "imgui.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <pch.h>
 
 namespace Inferno {
+namespace {
+
+MaterialParameterValue
+MakeEditableMaterialValue(MaterialParameterType type,
+                          const MaterialParameterValue *currentValue) {
+  if (currentValue && !std::holds_alternative<std::monostate>(*currentValue)) {
+    return *currentValue;
+  }
+
+  switch (type) {
+  case MaterialParameterType::Float:
+    return 0.0f;
+  case MaterialParameterType::Float2:
+    return glm::vec2(0.0f);
+  case MaterialParameterType::Float3:
+    return glm::vec3(0.0f);
+  case MaterialParameterType::Float4:
+  case MaterialParameterType::Color:
+    return glm::vec4(0.0f);
+  case MaterialParameterType::Int:
+    return int32_t{0};
+  case MaterialParameterType::UInt:
+    return uint32_t{0};
+  case MaterialParameterType::Bool:
+    return false;
+  case MaterialParameterType::Texture2D:
+    return std::string{};
+  }
+
+  return std::monostate{};
+}
+
+bool DrawMaterialParameterEditor(const MaterialParameterDefinition &definition,
+                                 MaterialParameterValue &value) {
+  const auto &editor = definition.Editor;
+  const char *label = editor.DisplayName.empty() ? definition.Name.c_str()
+                                                 : editor.DisplayName.c_str();
+  const bool hasRange = editor.Min.has_value() && editor.Max.has_value();
+  const float minimum = hasRange ? *editor.Min : 0.0f;
+  const float maximum = hasRange ? *editor.Max : 0.0f;
+
+  switch (definition.Type) {
+  case MaterialParameterType::Float: {
+    float &editable = std::get<float>(value);
+    return ImGui::DragFloat(label, &editable, editor.Speed, minimum, maximum);
+  }
+  case MaterialParameterType::Float2: {
+    glm::vec2 &editable = std::get<glm::vec2>(value);
+    return ImGui::DragFloat2(label, glm::value_ptr(editable), editor.Speed,
+                             minimum, maximum);
+  }
+  case MaterialParameterType::Float3: {
+    glm::vec3 &editable = std::get<glm::vec3>(value);
+    return ImGui::DragFloat3(label, glm::value_ptr(editable), editor.Speed,
+                             minimum, maximum);
+  }
+  case MaterialParameterType::Float4: {
+    glm::vec4 &editable = std::get<glm::vec4>(value);
+    return ImGui::DragFloat4(label, glm::value_ptr(editable), editor.Speed,
+                             minimum, maximum);
+  }
+  case MaterialParameterType::Color: {
+    glm::vec4 &editable = std::get<glm::vec4>(value);
+    return ImGui::ColorEdit4(label, glm::value_ptr(editable));
+  }
+  case MaterialParameterType::Int: {
+    int32_t &editable = std::get<int32_t>(value);
+    const int32_t integerMinimum = static_cast<int32_t>(minimum);
+    const int32_t integerMaximum = static_cast<int32_t>(maximum);
+    return ImGui::DragScalar(label, ImGuiDataType_S32, &editable, editor.Speed,
+                             hasRange ? &integerMinimum : nullptr,
+                             hasRange ? &integerMaximum : nullptr);
+  }
+  case MaterialParameterType::UInt: {
+    uint32_t &editable = std::get<uint32_t>(value);
+    const uint32_t integerMinimum =
+        static_cast<uint32_t>(std::max(minimum, 0.0f));
+    const uint32_t integerMaximum =
+        static_cast<uint32_t>(std::max(maximum, 0.0f));
+    return ImGui::DragScalar(label, ImGuiDataType_U32, &editable, editor.Speed,
+                             hasRange ? &integerMinimum : nullptr,
+                             hasRange ? &integerMaximum : nullptr);
+  }
+  case MaterialParameterType::Bool: {
+    bool &editable = std::get<bool>(value);
+    return ImGui::Checkbox(label, &editable);
+  }
+  case MaterialParameterType::Texture2D: {
+    constexpr size_t texturePathCapacity = 512;
+    std::array<char, texturePathCapacity> buffer{};
+    const std::string &editable = std::get<std::string>(value);
+    const size_t copyLength =
+        std::min(editable.size(), texturePathCapacity - 1);
+    std::memcpy(buffer.data(), editable.data(), copyLength);
+    if (ImGui::InputText(label, buffer.data(), buffer.size())) {
+      value = std::string(buffer.data());
+      return true;
+    }
+    return false;
+  }
+  }
+
+  return false;
+}
+
+} // namespace
+
 void UI::DrawTransformComponent(TransformComponent *transform,
                                 TransformEditorState &transformEditorState) {
   if (!transform) {
@@ -127,15 +237,46 @@ void UI::DrawMaterialComponent(MaterialComponent *material) {
   ImGui::PushID(material);
 
   if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
-    float metallic = material->GetMetallic();
-    float roughness = material->GetRoughness();
+    if (auto *instance = material->GetMaterialInstance()) {
+      const std::string_view templateName = instance->GetTemplate().GetName();
+      ImGui::Text("Template: %.*s", static_cast<int>(templateName.size()),
+                  templateName.data());
 
-    if (ImGui::SliderFloat("Metallic", &metallic, 0.0f, 1.0f, "%.2f")) {
-      material->SetMetallic(metallic);
-    }
+      const auto &definitions =
+          instance->GetTemplate().GetDescription().Parameters;
+      bool hasVisibleParameters = false;
+      for (size_t parameterIndex = 0; parameterIndex < definitions.size();
+           ++parameterIndex) {
+        const MaterialParameterDefinition &definition =
+            definitions[parameterIndex];
+        if (!definition.Editor.Visible) {
+          continue;
+        }
 
-    if (ImGui::SliderFloat("Roughness", &roughness, 0.0f, 1.0f, "%.2f")) {
-      material->SetRoughness(roughness);
+        hasVisibleParameters = true;
+        ImGui::PushID(static_cast<int>(parameterIndex));
+        ImGui::BeginDisabled(definition.Editor.ReadOnly);
+
+        MaterialParameterValue value = MakeEditableMaterialValue(
+            definition.Type, instance->GetParameter(parameterIndex));
+        if (DrawMaterialParameterEditor(definition, value)) {
+          instance->SetParameter(parameterIndex, std::move(value));
+        }
+
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset")) {
+          instance->ResetParameter(parameterIndex);
+        }
+
+        ImGui::EndDisabled();
+        ImGui::PopID();
+      }
+
+      if (hasVisibleParameters && ImGui::Button("Reset All")) {
+        instance->ResetAllParameters();
+      }
+    } else {
+      ImGui::TextUnformatted("Material instance has not been initialized yet");
     }
   }
 
@@ -152,6 +293,12 @@ void UI::DrawDirectionalLightComponent(DirectionalLightComponent *light) {
                               ImGuiTreeNodeFlags_DefaultOpen)) {
     glm::vec3 color = light->GetColor();
     float intensity = light->GetIntensity();
+    bool castShadows = light->GetCastShadows();
+    float shadowDistance = light->GetShadowDistance();
+    float shadowBias = light->GetShadowBias();
+    float shadowNormalBias = light->GetShadowNormalBias();
+    int shadowFilterRadius = light->GetShadowFilterRadius();
+    float shadowStrength = light->GetShadowStrength();
 
     if (ImGui::ColorEdit3("Color", glm::value_ptr(color))) {
       light->SetColor(color);
@@ -160,6 +307,37 @@ void UI::DrawDirectionalLightComponent(DirectionalLightComponent *light) {
     if (ImGui::DragFloat("Intensity", &intensity, 0.05f, 0.0f, 100000.0f)) {
       light->SetIntensity(intensity);
     }
+
+    if (ImGui::Checkbox("Cast Shadows", &castShadows)) {
+      light->SetCastShadows(castShadows);
+    }
+
+    ImGui::BeginDisabled(!castShadows);
+
+    if (ImGui::DragFloat("Shadow Coverage", &shadowDistance, 0.5f, 1.0f,
+                         1000.0f)) {
+      light->SetShadowDistance(shadowDistance);
+    }
+
+    if (ImGui::DragFloat("Shadow Bias", &shadowBias, 0.00001f, 0.0f, 0.1f,
+                         "%.5f")) {
+      light->SetShadowBias(shadowBias);
+    }
+
+    if (ImGui::DragFloat("Shadow Normal Bias", &shadowNormalBias, 0.00001f,
+                         0.0f, 0.1f, "%.5f")) {
+      light->SetShadowNormalBias(shadowNormalBias);
+    }
+
+    if (ImGui::SliderInt("Shadow PCF Radius", &shadowFilterRadius, 0, 3)) {
+      light->SetShadowFilterRadius(shadowFilterRadius);
+    }
+
+    if (ImGui::SliderFloat("Shadow Strength", &shadowStrength, 0.0f, 1.0f)) {
+      light->SetShadowStrength(shadowStrength);
+    }
+
+    ImGui::EndDisabled();
   }
 
   ImGui::PopID();
@@ -171,11 +349,16 @@ void UI::DrawPointLightComponent(PointLightComponent *light) {
 
   ImGui::PushID(light);
 
-  if (ImGui::CollapsingHeader("Point Light",
-                              ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (ImGui::CollapsingHeader("Point Light", ImGuiTreeNodeFlags_DefaultOpen)) {
     glm::vec3 color = light->GetColor();
     float intensity = light->GetIntensity();
     float range = light->GetRange();
+    float sourceRadius = light->GetSourceRadius();
+    bool castShadows = light->GetCastShadows();
+    float shadowBias = light->GetShadowBias();
+    float shadowNormalBias = light->GetShadowNormalBias();
+    int shadowFilterRadius = light->GetShadowFilterRadius();
+    float shadowStrength = light->GetShadowStrength();
 
     if (ImGui::ColorEdit3("Color", glm::value_ptr(color))) {
       light->SetColor(color);
@@ -188,6 +371,37 @@ void UI::DrawPointLightComponent(PointLightComponent *light) {
     if (ImGui::DragFloat("Range", &range, 0.1f, 0.0f, 100000.0f)) {
       light->SetRange(range);
     }
+
+    if (ImGui::DragFloat("Source Radius", &sourceRadius, 0.01f, 0.0f, 100000.0f,
+                         "%.3f")) {
+      light->SetSourceRadius(sourceRadius);
+    }
+
+    if (ImGui::Checkbox("Cast Shadows", &castShadows)) {
+      light->SetCastShadows(castShadows);
+    }
+
+    ImGui::BeginDisabled(!castShadows);
+
+    if (ImGui::DragFloat("Shadow Bias", &shadowBias, 0.0001f, 0.0f, 0.1f,
+                         "%.4f")) {
+      light->SetShadowBias(shadowBias);
+    }
+
+    if (ImGui::DragFloat("Shadow Normal Bias", &shadowNormalBias, 0.0001f, 0.0f,
+                         0.5f, "%.4f")) {
+      light->SetShadowNormalBias(shadowNormalBias);
+    }
+
+    if (ImGui::SliderInt("Shadow PCF Radius", &shadowFilterRadius, 0, 3)) {
+      light->SetShadowFilterRadius(shadowFilterRadius);
+    }
+
+    if (ImGui::SliderFloat("Shadow Strength", &shadowStrength, 0.0f, 1.0f)) {
+      light->SetShadowStrength(shadowStrength);
+    }
+
+    ImGui::EndDisabled();
   }
 
   ImGui::PopID();
@@ -199,14 +413,19 @@ void UI::DrawSpotLightComponent(SpotLightComponent *light) {
 
   ImGui::PushID(light);
 
-  if (ImGui::CollapsingHeader("Spot Light",
-                              ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (ImGui::CollapsingHeader("Spot Light", ImGuiTreeNodeFlags_DefaultOpen)) {
     glm::vec3 color = light->GetColor();
     float intensity = light->GetIntensity();
     float range = light->GetRange();
+    float sourceRadius = light->GetSourceRadius();
     float innerAngle = light->GetInnerConeAngleDegrees();
     float outerAngle = light->GetOuterConeAngleDegrees();
     float coneFalloffExponent = light->GetConeFalloffExponent();
+    bool castShadows = light->GetCastShadows();
+    float shadowBias = light->GetShadowBias();
+    float shadowNormalBias = light->GetShadowNormalBias();
+    int shadowFilterRadius = light->GetShadowFilterRadius();
+    float shadowStrength = light->GetShadowStrength();
 
     if (ImGui::ColorEdit3("Color", glm::value_ptr(color))) {
       light->SetColor(color);
@@ -218,6 +437,11 @@ void UI::DrawSpotLightComponent(SpotLightComponent *light) {
 
     if (ImGui::DragFloat("Range", &range, 0.1f, 0.0f, 100000.0f)) {
       light->SetRange(range);
+    }
+
+    if (ImGui::DragFloat("Source Radius", &sourceRadius, 0.01f, 0.0f, 100000.0f,
+                         "%.3f")) {
+      light->SetSourceRadius(sourceRadius);
     }
 
     if (ImGui::SliderFloat("Inner Angle", &innerAngle, 0.0f, outerAngle,
@@ -234,6 +458,32 @@ void UI::DrawSpotLightComponent(SpotLightComponent *light) {
                          8.0f, "%.2f")) {
       light->SetConeFalloffExponent(coneFalloffExponent);
     }
+
+    if (ImGui::Checkbox("Cast Shadows", &castShadows)) {
+      light->SetCastShadows(castShadows);
+    }
+
+    ImGui::BeginDisabled(!castShadows);
+
+    if (ImGui::DragFloat("Shadow Bias", &shadowBias, 0.00001f, 0.0f, 0.1f,
+                         "%.5f")) {
+      light->SetShadowBias(shadowBias);
+    }
+
+    if (ImGui::DragFloat("Shadow Normal Bias", &shadowNormalBias, 0.00001f,
+                         0.0f, 0.1f, "%.5f")) {
+      light->SetShadowNormalBias(shadowNormalBias);
+    }
+
+    if (ImGui::SliderInt("Shadow PCF Radius", &shadowFilterRadius, 0, 3)) {
+      light->SetShadowFilterRadius(shadowFilterRadius);
+    }
+
+    if (ImGui::SliderFloat("Shadow Strength", &shadowStrength, 0.0f, 1.0f)) {
+      light->SetShadowStrength(shadowStrength);
+    }
+
+    ImGui::EndDisabled();
   }
 
   ImGui::PopID();

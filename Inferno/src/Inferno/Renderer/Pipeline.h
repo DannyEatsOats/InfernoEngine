@@ -18,6 +18,9 @@ struct PipelineDescription {
   VkBool32 DepthTest = VK_TRUE;
   VkBool32 DepthWrite = VK_TRUE;
   VkFormat DepthFormat = VK_FORMAT_UNDEFINED;
+  VkBool32 DepthBias = VK_FALSE;
+  float DepthBiasConstant = 0.0f;
+  float DepthBiasSlope = 0.0f;
 
   std::vector<VkFormat> ColorFormats{};
   std::vector<VkPipelineColorBlendAttachmentState> BlendAttachments{};

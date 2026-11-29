@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <typeindex>
 #include <unordered_map>
@@ -13,6 +15,7 @@
 #include "Inferno/Core/Memory.h"
 #include "Inferno/Renderer/DeviceContext.h"
 #include "Inferno/Renderer/Mesh.h"
+#include "Inferno/Renderer/Material/MaterialTemplateRegistry.h"
 #include "Inferno/Renderer/PrimitiveMesh.h"
 #include "Inferno/Renderer/Shader.h"
 #include "Inferno/Renderer/Texture.h"
@@ -26,6 +29,14 @@ public:
   ~ResourceManager() = default;
 
   std::weak_ptr<void> GetLifetimeToken() const { return m_LifetimeToken; }
+
+  MaterialTemplateRegistry &GetMaterialTemplateRegistry() {
+    return m_MaterialTemplateRegistry;
+  }
+
+  const MaterialTemplateRegistry &GetMaterialTemplateRegistry() const {
+    return m_MaterialTemplateRegistry;
+  }
 
   // Loading
   template <typename T, typename... Args>
@@ -121,6 +132,83 @@ public:
 
     meshResources.emplace(resourceID, mesh);
     return mesh.get();
+  }
+
+  // Resolves both imported mesh IDs and persistent primitive:// IDs. Scene
+  // files can therefore use the same stable resource identifier regardless of
+  // how the mesh was originally created.
+  Mesh *LoadMesh(const std::string &resourceID) {
+    constexpr std::string_view primitivePrefix = "primitive://";
+    if (!std::string_view(resourceID).starts_with(primitivePrefix))
+      return Load<Mesh>(resourceID);
+
+    const std::string_view primitive =
+        std::string_view(resourceID).substr(primitivePrefix.size());
+    if (primitive == "cube") {
+      return LoadPrimitiveMesh({.Type = PrimitiveMeshType::Cube});
+    }
+
+    auto parseDimensions = [](std::string_view value, uint32_t &first,
+                              uint32_t &second) {
+      const size_t separator = value.find('x');
+      if (separator == std::string_view::npos || separator == 0 ||
+          separator + 1 >= value.size()) {
+        return false;
+      }
+
+      const std::string_view firstText = value.substr(0, separator);
+      const std::string_view secondText = value.substr(separator + 1);
+      const auto firstResult = std::from_chars(
+          firstText.data(), firstText.data() + firstText.size(), first);
+      const auto secondResult = std::from_chars(
+          secondText.data(), secondText.data() + secondText.size(), second);
+      return firstResult.ec == std::errc{} &&
+             firstResult.ptr == firstText.data() + firstText.size() &&
+             secondResult.ec == std::errc{} &&
+             secondResult.ptr == secondText.data() + secondText.size();
+    };
+
+    constexpr std::string_view planePrefix = "plane/";
+    if (primitive.starts_with(planePrefix)) {
+      uint32_t segmentsX = 0;
+      uint32_t segmentsZ = 0;
+      if (!parseDimensions(primitive.substr(planePrefix.size()), segmentsX,
+                           segmentsZ) ||
+          segmentsX == 0 || segmentsZ == 0) {
+        return nullptr;
+      }
+      return LoadPrimitiveMesh({
+          .Type = PrimitiveMeshType::Plane,
+          .PlaneSegmentsX = segmentsX,
+          .PlaneSegmentsZ = segmentsZ,
+      });
+    }
+
+    constexpr std::string_view spherePrefix = "uv-sphere/";
+    if (primitive.starts_with(spherePrefix)) {
+      uint32_t segments = 0;
+      uint32_t rings = 0;
+      if (!parseDimensions(primitive.substr(spherePrefix.size()), segments,
+                           rings) ||
+          segments < 3 || rings < 2) {
+        return nullptr;
+      }
+      return LoadPrimitiveMesh({
+          .Type = PrimitiveMeshType::UVSphere,
+          .SphereSegments = segments,
+          .SphereRings = rings,
+      });
+    }
+
+    return nullptr;
+  }
+
+  Texture *LoadTexture(const std::string &resourceID) {
+    if (resourceID == "builtin://white")
+      return GetDefaultWhiteTexture();
+    if (std::string_view(resourceID).starts_with("builtin://"))
+      return nullptr;
+    return Load<Texture>(resourceID);
   }
 
   Texture *GetDefaultWhiteTexture() {
@@ -352,6 +440,8 @@ private:
 
   std::unordered_map<std::type_index, std::unordered_set<std::string>>
       m_UnusedResources;
+
+  MaterialTemplateRegistry m_MaterialTemplateRegistry;
 
   // Declared last so it expires before the other manager state is destroyed.
   std::shared_ptr<void> m_LifetimeToken = std::make_shared<uint8_t>(0);

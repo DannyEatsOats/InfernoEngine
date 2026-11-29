@@ -8,19 +8,24 @@ layout(location = 3) in vec2 inTexCoord;
 layout(location = 0) out vec3 outWorldNormal;
 layout(location = 1) out vec2 outTexCoord;
 
-layout(push_constant) uniform Constants {
-    mat4 mvp;
+layout(set = 0, binding = 0, std140) uniform FrameData {
+    mat4 view;
+    mat4 projection;
+    mat4 viewProjection;
+    vec4 cameraPositionTime;
+    vec4 viewportSize;
+} frameData;
+
+layout(push_constant) uniform ObjectData {
     mat4 model;
     vec4 color;
-    uint id;
-    float metallic;
-    float roughness;
-} push;
+    uvec4 metadata;
+} objectData;
 
 void main() {
-    gl_Position = push.mvp * vec4(inPosition, 1.0);
+    gl_Position = frameData.viewProjection * objectData.model * vec4(inPosition, 1.0);
 
-    mat3 normalMatrix = transpose(inverse(mat3(push.model)));
+    mat3 normalMatrix = transpose(inverse(mat3(objectData.model)));
     outWorldNormal = normalize(normalMatrix * inNormal);
     outTexCoord = inTexCoord;
 }

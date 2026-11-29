@@ -11,18 +11,24 @@
 #include "Inferno/Utils/DeltaTime.h"
 
 namespace Inferno {
+class Scene;
+
 class Entity {
 public:
   static constexpr uint32_t NULL_ENTITY = 0;
+  using UUID = uint64_t;
+  static constexpr UUID NULL_UUID = 0;
 
-  explicit Entity(const std::string &name) : m_Name(name) {
-    m_ID = NEXT_ENTITY_ID++;
-  }
+  explicit Entity(const std::string &name, Scene *scene = nullptr,
+                  UUID uuid = NULL_UUID);
+  ~Entity();
 
   const std::string &GetName() const { return m_Name; }
-  const uint32_t GetID() const {return m_ID;}
+  uint32_t GetID() const { return m_ID; }
+  UUID GetUUID() const { return m_UUID; }
   bool IsActive() const { return m_Active; }
   void SetActive(bool isActive) { m_Active = isActive; }
+  Scene *GetScene() const { return m_Scene; }
 
   void Initialize();
   void Update(DeltaTime deltTime);
@@ -60,6 +66,16 @@ public:
     return nullptr;
   }
 
+  template <typename T> const T *GetComponent() const {
+    size_t typeID = Component::GetTypeID<T>();
+    auto it = m_ComponentMap.find(typeID);
+    if (it != m_ComponentMap.end()) {
+      return static_cast<const T *>(it->second);
+    }
+
+    return nullptr;
+  }
+
   template <typename T> bool RemoveComponent() {
     size_t typeID = Component::GetTypeID<T>();
     auto it = m_ComponentMap.find(typeID);
@@ -71,6 +87,7 @@ public:
       for (auto compIt = m_Components.begin(); compIt != m_Components.end();
            ++compIt) {
         if (compIt->get() == componentPtr) {
+          componentPtr->Destroy();
           m_Components.erase(compIt);
           return true;
         }
@@ -80,8 +97,8 @@ public:
     return false;
   }
 
-  Entity *Clone() const {
-    Entity *clonedEntity = new Entity(m_Name);
+  Entity *Clone(Scene *scene = nullptr) const {
+    Entity *clonedEntity = new Entity(m_Name, scene, m_UUID);
     clonedEntity->m_Active = m_Active;
 
     for (const auto &comp : m_Components) {
@@ -109,12 +126,17 @@ public:
   }
 
 private:
+  static UUID AcquireUUID(UUID requestedUUID);
+
   uint32_t m_ID;
+  UUID m_UUID = NULL_UUID;
   std::string m_Name;
   bool m_Active = true;
+  Scene *m_Scene = nullptr;
   std::vector<std::unique_ptr<Component>> m_Components;
   std::unordered_map<size_t, Component *> m_ComponentMap;
 
   static uint32_t NEXT_ENTITY_ID;
+  static UUID NEXT_ENTITY_UUID;
 };
 } // namespace Inferno

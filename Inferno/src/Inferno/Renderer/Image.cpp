@@ -1,7 +1,7 @@
 #include <pch.h>
 #include <stdexcept>
-#include <vulkan/vulkan_core.h>
 #include <volk/volk.h>
+#include <vulkan/vulkan_core.h>
 
 #include "Image.h"
 #include "VulkanUtils.h"
@@ -17,14 +17,14 @@ Image::Image(const DeviceContext *context, const ImageSpec &spec)
   createInfo.extent.height = spec.Height;
   createInfo.extent.depth = 1;
   createInfo.mipLevels = spec.MipLevels;
-  createInfo.arrayLayers = 1;
+  createInfo.arrayLayers = spec.ArrayLayers;
   createInfo.format = spec.Format;
   createInfo.tiling = spec.Tiling;
   createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   createInfo.usage = spec.Usage;
   createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   createInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-  createInfo.flags = 0;
+  createInfo.flags = spec.Flags;
 
   if (vkCreateImage(m_Context->Device, &createInfo, nullptr, &m_Image) !=
       VK_SUCCESS) {
@@ -58,12 +58,13 @@ Image::Image(const DeviceContext *context, const ImageSpec &spec)
   m_Height = spec.Height;
   m_Format = spec.Format;
   m_MipLevels = spec.MipLevels;
+  m_ArrayLayers = spec.ArrayLayers;
 
   // Create Image View
   VkImageViewCreateInfo viewInfo{};
   viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   viewInfo.image = m_Image;
-  viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  viewInfo.viewType = spec.ViewType;
   viewInfo.format = m_Format;
   viewInfo.pNext = nullptr;
   viewInfo.flags = 0;
@@ -72,11 +73,29 @@ Image::Image(const DeviceContext *context, const ImageSpec &spec)
   viewInfo.subresourceRange.baseMipLevel = 0;
   viewInfo.subresourceRange.levelCount = spec.MipLevels;
   viewInfo.subresourceRange.baseArrayLayer = 0;
-  viewInfo.subresourceRange.layerCount = 1;
+  viewInfo.subresourceRange.layerCount = spec.ArrayLayers;
 
   if (vkCreateImageView(m_Context->Device, &viewInfo, nullptr, &m_ImageView) !=
       VK_SUCCESS) {
     throw std::runtime_error("Failed To Create Image View");
+  }
+
+  if (spec.CreateLayerViews) {
+    m_LayerViews.reserve(spec.ArrayLayers);
+    for (uint32_t layer = 0; layer < spec.ArrayLayers; ++layer) {
+      VkImageViewCreateInfo layerViewInfo = viewInfo;
+      layerViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      layerViewInfo.subresourceRange.baseArrayLayer = layer;
+      layerViewInfo.subresourceRange.layerCount = 1;
+
+      VkImageView layerView = VK_NULL_HANDLE;
+      if (vkCreateImageView(m_Context->Device, &layerViewInfo, nullptr,
+                            &layerView) != VK_SUCCESS) {
+        CleanUp();
+        throw std::runtime_error("Failed To Create Layer Image View");
+      }
+      m_LayerViews.push_back(layerView);
+    }
   }
 }
 
@@ -85,9 +104,10 @@ Image::~Image() { CleanUp(); }
 Image::Image(Image &&other)
     : m_Context(other.m_Context), m_Image(other.m_Image),
       m_Memory(other.m_Memory), m_Offset(other.m_Offset),
-      m_ImageView(other.m_ImageView), m_Width(other.m_Width),
+      m_ImageView(other.m_ImageView),
+      m_LayerViews(std::move(other.m_LayerViews)), m_Width(other.m_Width),
       m_Height(other.m_Height), m_MipLevels(other.m_MipLevels),
-      m_Format(other.m_Format) {
+      m_ArrayLayers(other.m_ArrayLayers), m_Format(other.m_Format) {
   other.m_Context = nullptr;
 
   other.m_Image = VK_NULL_HANDLE;
@@ -98,6 +118,7 @@ Image::Image(Image &&other)
   other.m_Width = 0;
   other.m_Height = 0;
   other.m_MipLevels = 1;
+  other.m_ArrayLayers = 1;
   other.m_Format = VK_FORMAT_UNDEFINED;
 }
 
@@ -112,9 +133,11 @@ Image &Image::operator=(Image &&other) {
   m_Memory = other.m_Memory;
   m_Offset = other.m_Offset;
   m_ImageView = other.m_ImageView;
+  m_LayerViews = std::move(other.m_LayerViews);
   m_Width = other.m_Width;
   m_Height = other.m_Height;
   m_MipLevels = other.m_MipLevels;
+  m_ArrayLayers = other.m_ArrayLayers;
   m_Format = other.m_Format;
 
   other.m_Context = nullptr;
@@ -125,12 +148,19 @@ Image &Image::operator=(Image &&other) {
   other.m_Width = 0;
   other.m_Height = 0;
   other.m_MipLevels = 1;
+  other.m_ArrayLayers = 1;
   other.m_Format = VK_FORMAT_UNDEFINED;
 
   return *this;
 }
 
 void Image::CleanUp() {
+  for (VkImageView layerView : m_LayerViews) {
+    if (layerView != VK_NULL_HANDLE)
+      vkDestroyImageView(m_Context->Device, layerView, nullptr);
+  }
+  m_LayerViews.clear();
+
   if (m_ImageView != VK_NULL_HANDLE)
     vkDestroyImageView(m_Context->Device, m_ImageView, nullptr);
 

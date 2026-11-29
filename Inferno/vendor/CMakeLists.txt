@@ -4,6 +4,13 @@ project(vendor LANGUAGES CXX)
 add_subdirectory(glm)
 
 # ------------------------
+# JSON
+# ------------------------
+
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+add_subdirectory(json)
+
+# ------------------------
 # spdlog
 # ------------------------
 

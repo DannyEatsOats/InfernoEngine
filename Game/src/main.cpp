@@ -8,23 +8,75 @@
 #include "glm/ext/quaternion_trigonometric.hpp"
 #include "glm/ext/vector_float3.hpp"
 #include "glm/trigonometric.hpp"
+#include "Inferno/ECS/NativeScriptComponent.h"
+#include "ShipBuoyancyScript.h"
+#include "WaterControllerScript.h"
+#include "WaterMaterial.h"
 #include <Inferno.h>
+#include <filesystem>
 #include <imgui.h>
+#include <iostream>
+#include <string_view>
+#include <utility>
 
 namespace Inferno {
 class GameScene : public Inferno::Scene {
 public:
-  GameScene(const std::string &name) : Inferno::Scene(name) {}
+  GameScene(const std::string &name, std::filesystem::path scenePath)
+      : Inferno::Scene(name), m_ScenePath(std::move(scenePath)) {
+    const bool shipRegistered =
+        m_ScriptRegistry.Register<GameContent::ShipBuoyancyScript>(
+            "Game.ShipBuoyancy",
+            [](const NativeScriptState &state) {
+              return MakeScope<GameContent::ShipBuoyancyScript>(
+                  state.GetOr<float>("bobHeight", 0.12f),
+                  state.GetOr<float>("bobPeriod", 3.4f),
+                  state.GetOr<float>("pitchDegrees", 2.0f),
+                  state.GetOr<float>("pitchPeriod", 4.6f),
+                  state.GetOr<float>("rollDegrees", 4.0f),
+                  state.GetOr<float>("rollPeriod", 3.8f));
+            },
+            [](const GameContent::ShipBuoyancyScript &script) {
+              NativeScriptState state;
+              state.Set("bobHeight", script.GetBobHeight());
+              state.Set("bobPeriod", script.GetBobPeriod());
+              state.Set("pitchDegrees", script.GetPitchDegrees());
+              state.Set("pitchPeriod", script.GetPitchPeriod());
+              state.Set("rollDegrees", script.GetRollDegrees());
+              state.Set("rollPeriod", script.GetRollPeriod());
+              return state;
+            });
+
+    const bool waterRegistered =
+        m_ScriptRegistry.Register<GameContent::WaterControllerScript>(
+            "Game.WaterController",
+            [](const NativeScriptState &state) {
+              return MakeScope<GameContent::WaterControllerScript>(
+                  state.GetOr<uint32_t>("randomSeed", 0x7A6D31E5u),
+                  state.GetOr<float>("holdDuration", 4.0f),
+                  state.GetOr<float>("transitionDuration", 4.0f));
+            },
+            [](const GameContent::WaterControllerScript &script) {
+              NativeScriptState state;
+              state.Set("randomSeed", script.GetInitialRandomSeed());
+              state.Set("holdDuration", script.GetHoldDuration());
+              state.Set("transitionDuration", script.GetTransitionDuration());
+              return state;
+            });
+
+    if (!shipRegistered || !waterRegistered)
+      throw std::logic_error("Failed to register Game native scripts");
+  }
   virtual ~GameScene() = default;
 
   Scope<Scene> Clone() override {
-    Scope<GameScene> snapshot = MakeScope<GameScene>(m_Name);
+    Scope<GameScene> snapshot = MakeScope<GameScene>(m_Name, m_ScenePath);
 
     snapshot->m_ResourceManager = m_ResourceManager;
     snapshot->m_CallbackFn = m_CallbackFn;
 
     for (auto entity : m_Entities) {
-      Entity *clonedEntity = entity->Clone();
+      Entity *clonedEntity = entity->Clone(snapshot.get());
       snapshot->m_Entities.push_back(clonedEntity);
 
       if (entity == m_ActiveCamera) {
@@ -41,9 +93,48 @@ public:
 
   void OnGuiRender() override {}
 
-  void SaveScene() override {}
+  void SaveScene() override {
+    const SceneSerializationResult result =
+        SceneSerializer::Save(*this, m_ScriptRegistry, m_ScenePath);
+    if (!result) {
+      GAME_LOG_ERROR("Failed to save scene '{}': {}", m_ScenePath.string(),
+                     result.Error);
+      return;
+    }
+
+    GAME_LOG_INFO("Saved scene to '{}'", m_ScenePath.string());
+  }
 
   void LoadScene() override {
+    const MaterialTemplate *waterMaterialTemplate =
+        m_ResourceManager->GetMaterialTemplateRegistry().Find(
+            GameContent::OceanWaterMaterialName);
+    if (!waterMaterialTemplate) {
+      MaterialTemplateRegistrationResult registration =
+          m_ResourceManager->GetMaterialTemplateRegistry().Register(
+              GameContent::CreateOceanWaterMaterial());
+      if (!registration) {
+        throw std::runtime_error("Failed to register OceanWater material");
+      }
+      waterMaterialTemplate = registration.Template;
+    }
+
+    if (std::filesystem::exists(m_ScenePath)) {
+      const SceneSerializationResult result =
+          SceneSerializer::Load(*this, *m_ResourceManager, m_ScriptRegistry,
+                                m_ScenePath);
+      if (!result) {
+        throw std::runtime_error("Failed to load scene '" +
+                                 m_ScenePath.string() + "': " + result.Error);
+      }
+
+      GAME_LOG_INFO("Loaded scene from '{}'", m_ScenePath.string());
+      return;
+    }
+
+    GAME_LOG_INFO("Scene '{}' does not exist; creating the default scene",
+                  m_ScenePath.string());
+
     // Setting Active Gameplay Camera
     {
       Entity *mainCamera = CreateEntity("MainCamera");
@@ -124,6 +215,23 @@ public:
       auto texture =
           m_ResourceManager->Load<Texture>("kenney/Textures/colormap");
       ship->AddComponent<MeshComponent>(mesh, texture);
+      ship->AddComponent<NativeScriptComponent>()
+          ->AddScript<GameContent::ShipBuoyancyScript>();
+    }
+
+    {
+      Entity *ship = CreateEntity("ship");
+      auto *transform = ship->AddComponent<TransformComponent>();
+
+      transform->SetScale(glm::vec3(0.3f, 0.3f, 0.3f));
+
+      auto mesh = m_ResourceManager->Load<Mesh>(
+          "kenney/Models/OBJ format/ship-ghost");
+      auto texture =
+          m_ResourceManager->Load<Texture>("kenney/Textures/colormap");
+      ship->AddComponent<MeshComponent>(mesh, texture);
+      ship->AddComponent<NativeScriptComponent>()
+          ->AddScript<GameContent::ShipBuoyancyScript>();
     }
 
     {
@@ -187,6 +295,24 @@ public:
       auto *texture =
           m_ResourceManager->Load<Texture>("kenney/Textures/colormap");
       plane->AddComponent<MeshComponent>(mesh, texture);
+    }
+
+    {
+      Entity *water = CreateEntity("Ocean Water");
+      auto *transform = water->GetComponent<TransformComponent>();
+      transform->SetPosition(glm::vec3(0.0f, -0.35f, -3.0f));
+      transform->SetScale(glm::vec3(20.0f, 1.0f, 20.0f));
+
+      auto *mesh = m_ResourceManager->LoadPrimitiveMesh({
+          .Type = PrimitiveMeshType::Plane,
+          .PlaneSegmentsX = 500,
+          .PlaneSegmentsZ = 500,
+      });
+      water->AddComponent<MeshComponent>(mesh);
+      water->AddComponent<MaterialComponent>(
+          MaterialInstance(*waterMaterialTemplate));
+      water->AddComponent<NativeScriptComponent>()
+          ->AddScript<GameContent::WaterControllerScript>();
     }
 
     {
@@ -302,12 +428,54 @@ public:
       return false;
     });
   }
+
+private:
+  NativeScriptRegistry m_ScriptRegistry;
+  std::filesystem::path m_ScenePath;
 };
 } // namespace Inferno
 
-int main() {
+int main(int argc, char **argv) {
+  std::filesystem::path scenePath = "assets/scenes/GameScene.inferno";
+
+  for (int argumentIndex = 1; argumentIndex < argc; ++argumentIndex) {
+    const std::string_view argument(argv[argumentIndex]);
+    if (argument == "--help" || argument == "-h") {
+      std::cout << "Usage: Game [--scene <path>]\n";
+      return 0;
+    }
+
+    if (argument == "--scene") {
+      if (argumentIndex + 1 >= argc || argv[argumentIndex + 1][0] == '\0') {
+        std::cerr << "Game: --scene requires a non-empty path\n";
+        return 1;
+      }
+      scenePath = argv[++argumentIndex];
+      continue;
+    }
+
+    constexpr std::string_view scenePrefix = "--scene=";
+    if (argument.starts_with(scenePrefix)) {
+      const std::string_view value = argument.substr(scenePrefix.size());
+      if (value.empty()) {
+        std::cerr << "Game: --scene requires a non-empty path\n";
+        return 1;
+      }
+      scenePath = value;
+      continue;
+    }
+
+    std::cerr << "Game: unknown argument '" << argument
+              << "'\nUse --help to see available options.\n";
+    return 1;
+  }
+
+  std::string sceneName = scenePath.stem().string();
+  if (sceneName.empty())
+    sceneName = "GameScene";
+
   Inferno::Engine app = Inferno::Engine();
-  auto scene = Inferno::MakeScope<Inferno::GameScene>("GameScene");
+  auto scene = Inferno::MakeScope<Inferno::GameScene>(sceneName, scenePath);
   app.QueueActiveScene(std::move(scene));
   app.Run();
 }

@@ -239,13 +239,23 @@ void EditorSystem::AppendDebugLines(
   auto *pointLight = (*entityIt)->GetComponent<PointLightComponent>();
   if (pointLight) {
     auto *transform = (*entityIt)->GetComponent<TransformComponent>();
-    AppendCircle(debugLines, transform->GetPosition(), {1.0f, 0.0f, 0.0f},
+    const glm::vec3 position = transform->GetPosition();
+    const float sourceRadius = pointLight->GetSourceRadius();
+
+    AppendCircle(debugLines, position, {1.0f, 0.0f, 0.0f},
+                 {0.0f, 1.0f, 0.0f}, sourceRadius, 16, color);
+    AppendCircle(debugLines, position, {1.0f, 0.0f, 0.0f},
+                 {0.0f, 0.0f, 1.0f}, sourceRadius, 16, color);
+    AppendCircle(debugLines, position, {0.0f, 1.0f, 0.0f},
+                 {0.0f, 0.0f, 1.0f}, sourceRadius, 16, color);
+
+    AppendCircle(debugLines, position, {1.0f, 0.0f, 0.0f},
                  {0.0f, 1.0f, 0.0f}, pointLight->GetRange(), 32, color);
 
-    AppendCircle(debugLines, transform->GetPosition(), {1.0f, 0.0f, 0.0f},
+    AppendCircle(debugLines, position, {1.0f, 0.0f, 0.0f},
                  {0.0f, 0.0f, 1.0f}, pointLight->GetRange(), 32, color);
 
-    AppendCircle(debugLines, transform->GetPosition(), {0.0f, 1.0f, 0.0f},
+    AppendCircle(debugLines, position, {0.0f, 1.0f, 0.0f},
                  {0.0f, 0.0f, 1.0f}, pointLight->GetRange(), 32, color);
   }
 
@@ -270,6 +280,9 @@ void EditorSystem::AppendDebugLines(
         glm::radians(spotLight->GetInnerConeAngleDegrees());
     const float outerAngle =
         glm::radians(spotLight->GetOuterConeAngleDegrees());
+
+    AppendCircle(debugLines, apex, right, up, spotLight->GetSourceRadius(), 16,
+                 color);
 
     const glm::vec3 innerCenter =
         apex + direction * (range * std::cos(innerAngle));

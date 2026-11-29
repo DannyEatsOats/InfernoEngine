@@ -20,8 +20,16 @@ add_library(Inferno
         src/Inferno/ECS/Component.cpp
         src/Inferno/ECS/Entity.h
         src/Inferno/ECS/Entity.cpp
+        src/Inferno/ECS/NativeScript.h
+        src/Inferno/ECS/NativeScript.cpp
+        src/Inferno/ECS/NativeScriptComponent.h
+        src/Inferno/ECS/NativeScriptComponent.cpp
+        src/Inferno/ECS/NativeScriptRegistry.h
+        src/Inferno/ECS/NativeScriptRegistry.cpp
         src/Inferno/ECS/Scene.h
         src/Inferno/ECS/Scene.cpp
+        src/Inferno/Serialization/SceneSerializer.h
+        src/Inferno/Serialization/SceneSerializer.cpp
         # RENDERER
         src/Inferno/Renderer/BoundingBox.h
         src/Inferno/Renderer/Buffer.h
@@ -34,6 +42,15 @@ add_library(Inferno
         src/Inferno/Renderer/Mesh.h
         src/Inferno/Renderer/Mesh.cpp
         src/Inferno/Renderer/MeshData.h
+        src/Inferno/Renderer/Material/BuiltInMaterialTemplates.h
+        src/Inferno/Renderer/Material/BuiltInMaterialTemplates.cpp
+        src/Inferno/Renderer/Material/MaterialInstance.h
+        src/Inferno/Renderer/Material/MaterialInstance.cpp
+        src/Inferno/Renderer/Material/MaterialShaderData.h
+        src/Inferno/Renderer/Material/MaterialTemplate.h
+        src/Inferno/Renderer/Material/MaterialTemplate.cpp
+        src/Inferno/Renderer/Material/MaterialTemplateRegistry.h
+        src/Inferno/Renderer/Material/MaterialTemplateRegistry.cpp
         src/Inferno/Renderer/PrimitiveMesh.h
         src/Inferno/Renderer/Renderer.h
         src/Inferno/Renderer/Renderer.cpp
@@ -92,6 +109,7 @@ target_link_libraries(Inferno
         Vulkan::Vulkan
         glfw
         glm::glm
+        nlohmann_json::nlohmann_json
         spdlog
         tinyobjloader
         tinygltf

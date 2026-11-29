@@ -3,6 +3,12 @@ project(Game)
 
 add_executable(Game
     src/main.cpp
+    src/ShipBuoyancyScript.cpp
+    src/ShipBuoyancyScript.h
+    src/WaterControllerScript.cpp
+    src/WaterControllerScript.h
+    src/WaterMaterial.cpp
+    src/WaterMaterial.h
 )
 
 target_include_directories(Game
@@ -43,4 +49,3 @@ else()
 endif()
 
 add_dependencies(Game CopyAssets)
-

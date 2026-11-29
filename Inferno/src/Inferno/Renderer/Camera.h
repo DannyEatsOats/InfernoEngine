@@ -85,6 +85,8 @@ public:
   void SetOrthographic(float size, float aspect, float nearPlane,
                        float farPlane) {
     m_Type = CamType::ORTHOGRAPHIC;
+    m_OrthographicSize = size;
+    m_AspectRatio = aspect;
     m_OrthoLeft = -size * aspect;
     m_OrthoRight = size * aspect;
     m_OrthoBottom = -size;
@@ -96,6 +98,10 @@ public:
 
   void SetAspectRatio(float aspect) {
     m_AspectRatio = aspect;
+    if (m_Type == CamType::ORTHOGRAPHIC) {
+      m_OrthoLeft = -m_OrthographicSize * aspect;
+      m_OrthoRight = m_OrthographicSize * aspect;
+    }
     m_ProjectionDirty = true;
   }
 
@@ -123,6 +129,7 @@ public:
   float GetNear() const { return m_NearPlane; }
   float GetFar() const { return m_FarPlane; }
   float GetAspect() const { return m_AspectRatio; }
+  float GetOrthographicSize() const { return m_OrthographicSize; }
 
 private:
   mutable glm::mat4 m_ProjectionMatrix = glm::mat4(1.0f);
@@ -134,6 +141,7 @@ private:
   // Ortho params
   float m_OrthoLeft = -1.0f, m_OrthoRight = 1.0f;
   float m_OrthoBottom = -1.0f, m_OrthoTop = 1.0f;
+  float m_OrthographicSize = 1.0f;
 
   // Shared
   float m_NearPlane = 0.1f;

@@ -7,6 +7,9 @@ const uint cullingWorkgroupSize = 64;
 struct PointLight {
     vec4 positionRange;
     vec4 colorIntensity;
+    vec4 shape;
+    vec4 shadowSettings;
+    vec4 shadowFilterSettings;
 };
 
 struct SpotLight {
@@ -14,6 +17,8 @@ struct SpotLight {
     vec4 directionInnerConeCos;
     vec4 colorIntensity;
     vec4 outerConeCos;
+    vec4 shadowSettings;
+    vec4 shadowFilterSettings;
 };
 
 layout(std430, set = 0, binding = 4) readonly buffer PointLightBuffer {

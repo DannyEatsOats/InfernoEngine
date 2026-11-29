@@ -5,6 +5,8 @@
 #include "Inferno/Core/Memory.h"
 #include "Inferno/ECS/Entity.h"
 #include "Inferno/Renderer/Image.h"
+#include "Inferno/Renderer/Material/BuiltInMaterialTemplates.h"
+#include "Inferno/Renderer/Material/MaterialInstance.h"
 #include "Inferno/Renderer/Mesh.h"
 #include "Inferno/Renderer/Pipeline.h"
 #include "Inferno/Renderer/Vertices.h"
@@ -15,6 +17,7 @@
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +25,7 @@
 #include <optional>
 #include <pch.h>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 #include <volk/volk.h>
 #include <vulkan/vulkan_core.h>
@@ -31,28 +35,125 @@
 #include "PushConstants.h"
 #include "Renderer.h"
 
+#include <glm/ext/matrix_clip_space.hpp>
+#include <glm/ext/matrix_transform.hpp>
 #include <glm/glm.hpp>
 
 namespace Inferno {
+namespace {
+
+static_assert(sizeof(PointLightData) ==
+              MaterialShaderContract::PointLightStrideBytes);
+static_assert(sizeof(SpotLightData) ==
+              MaterialShaderContract::SpotLightStrideBytes);
+
+uint32_t FloatBits(float value) { return std::bit_cast<uint32_t>(value); }
+
+glm::uvec4 PackMaterialParameter(const MaterialParameterValue &value) {
+  glm::uvec4 packed(0u);
+
+  if (const auto *scalar = std::get_if<float>(&value)) {
+    packed.x = FloatBits(*scalar);
+  } else if (const auto *vector = std::get_if<glm::vec2>(&value)) {
+    packed.x = FloatBits(vector->x);
+    packed.y = FloatBits(vector->y);
+  } else if (const auto *vector = std::get_if<glm::vec3>(&value)) {
+    packed.x = FloatBits(vector->x);
+    packed.y = FloatBits(vector->y);
+    packed.z = FloatBits(vector->z);
+  } else if (const auto *vector = std::get_if<glm::vec4>(&value)) {
+    packed.x = FloatBits(vector->x);
+    packed.y = FloatBits(vector->y);
+    packed.z = FloatBits(vector->z);
+    packed.w = FloatBits(vector->w);
+  } else if (const auto *integer = std::get_if<int32_t>(&value)) {
+    packed.x = static_cast<uint32_t>(*integer);
+  } else if (const auto *integer = std::get_if<uint32_t>(&value)) {
+    packed.x = *integer;
+  } else if (const auto *boolean = std::get_if<bool>(&value)) {
+    packed.x = *boolean ? 1u : 0u;
+  }
+
+  // Texture parameters are represented by descriptor bindings rather than
+  // inline data. Their slot remains zero until generic texture slots are
+  // introduced into the material descriptor contract.
+  return packed;
+}
+
+} // namespace
+
+void Renderer::UpdateDirectionalShadowData(const RenderWorld &renderWorld,
+                                           const RenderView &view) {
+  m_DirectionalShadowData = DirectionalShadowData{};
+
+  if (!renderWorld.DirectionalLights.empty()) {
+    const DirectionalLightData &light = renderWorld.DirectionalLights.front();
+    if (light.ShadowSettings.x < 0.5f) {
+      m_Frames[m_FrameIndex].DirectionalShadowBuffer->Update(
+          &m_DirectionalShadowData, sizeof(m_DirectionalShadowData));
+      return;
+    }
+
+    const glm::mat4 inverseView = glm::inverse(view.Camera.View);
+    const glm::vec3 cameraPosition = glm::vec3(inverseView[3]);
+    const glm::vec3 cameraForward = glm::normalize(
+        glm::vec3(inverseView * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f)));
+    const glm::vec3 lightDirection = glm::normalize(glm::vec3(light.Direction));
+
+    const float shadowExtent = glm::max(light.ShadowSettings.y, 1.0f);
+    const float shadowDepth = glm::max(shadowExtent * 3.0f, 20.0f);
+    const glm::vec3 shadowCenter =
+        cameraPosition + cameraForward * (shadowExtent * 0.4f);
+    const glm::vec3 lightPosition =
+        shadowCenter - lightDirection * (shadowDepth * 0.5f);
+    const glm::vec3 up =
+        std::abs(glm::dot(lightDirection, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
+            ? glm::vec3(1.0f, 0.0f, 0.0f)
+            : glm::vec3(0.0f, 1.0f, 0.0f);
+
+    const glm::mat4 lightView = glm::lookAt(lightPosition, shadowCenter, up);
+    glm::mat4 lightProjection =
+        glm::ortho(-shadowExtent, shadowExtent, -shadowExtent, shadowExtent,
+                   0.1f, shadowDepth);
+    lightProjection[1][1] *= -1.0f;
+
+    m_DirectionalShadowData.ViewProjection = lightProjection * lightView;
+    m_DirectionalShadowData.Settings =
+        glm::vec4(1.0f, 1.0f / DIRECTIONAL_SHADOW_RESOLUTION,
+                  light.ShadowSettings.z, light.ShadowSettings.w);
+    m_DirectionalShadowData.FilterSettings = light.ShadowFilterSettings;
+  }
+
+  m_Frames[m_FrameIndex].DirectionalShadowBuffer->Update(
+      &m_DirectionalShadowData, sizeof(m_DirectionalShadowData));
+}
+
 void Renderer::StartUp(ResourceManager *resourceManager, GUISystem *guiSystem) {
   m_ResourceManager = resourceManager;
   m_GUISystem = guiSystem;
 
   CreateGBufferImages();
   CreateHDRSceneColorImages();
+  CreateSelectionMaskImages();
   CreateTextureDescriptorResources();
-  CreateForwardPipeline();
+  CreateMaterialShaderResources();
   CreateGBufferPipeline();
   CreateLightBuffers();
   CreateTiledLightCullingBuffers();
+  CreateDirectionalShadowResources();
+  CreateSpotShadowResources();
+  CreatePointShadowResources();
   CreateGBufferDescriptorResources();
+  CreateTransparentSceneDescriptorResources();
   CreateGBufferDebugPipeline();
   CreateDeferredLightingPipeline();
   CreateTiledLightCullingPipeline();
   CreateToneMappingDescriptorResources();
   CreateToneMappingPipeline();
   CreateGridPipeline();
+  CreateDirectionalShadowPipeline();
   CreateOutlineDescriptorResources();
+  CreateSelectionMaskPipeline();
   CreateOutlinePipeline();
   CreateDebugLinePipeline();
   AllocateCommandBuffer();
@@ -85,10 +186,27 @@ void Renderer::ShutDown() {
     vkDestroyDescriptorPool(m_Context->Device, m_TextureDescriptorPool,
                             nullptr);
 
+    for (VkDescriptorPool pool : m_MaterialDescriptorPools) {
+      vkDestroyDescriptorPool(m_Context->Device, pool, nullptr);
+    }
+    vkDestroyDescriptorPool(m_Context->Device, m_MaterialFrameDescriptorPool,
+                            nullptr);
+    vkDestroyDescriptorSetLayout(m_Context->Device,
+                                 m_MaterialDescriptorSetLayout, nullptr);
+    vkDestroyDescriptorSetLayout(m_Context->Device,
+                                 m_MaterialFrameDescriptorSetLayout, nullptr);
+
     vkDestroySampler(m_Context->Device, m_GBufferSampler, nullptr);
+    vkDestroySampler(m_Context->Device, m_DirectionalShadowSampler, nullptr);
+    vkDestroySampler(m_Context->Device, m_PointShadowSampler, nullptr);
     vkDestroyDescriptorSetLayout(m_Context->Device,
                                  m_GBufferDescriptorSetLayout, nullptr);
     vkDestroyDescriptorPool(m_Context->Device, m_GBufferDescriptorPool,
+                            nullptr);
+
+    vkDestroyDescriptorSetLayout(
+        m_Context->Device, m_TransparentSceneDescriptorSetLayout, nullptr);
+    vkDestroyDescriptorPool(m_Context->Device, m_TransparentSceneDescriptorPool,
                             nullptr);
 
     vkDestroySampler(m_Context->Device, m_ToneMappingSampler, nullptr);
@@ -107,8 +225,17 @@ void Renderer::ShutDown() {
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
       m_Frames[i].GeometryBuffer = GBuffer{};
       m_Frames[i].SceneColor = HDRSceneColor{};
+      m_Frames[i].SelectionMask = Image{};
+      m_Frames[i].DirectionalShadowMap = Image{};
+      m_Frames[i].SpotShadowMaps = Image{};
+      m_Frames[i].PointShadowMaps = Image{};
+      m_Frames[i].DirectionalShadowBuffer.reset();
+      m_Frames[i].SpotShadowBuffer.reset();
+      m_Frames[i].PointShadowBuffer.reset();
       m_Frames[i].PointLightBuffer.reset();
       m_Frames[i].SpotLightBuffer.reset();
+      m_Frames[i].MaterialFrameBuffer.reset();
+      m_Frames[i].MaterialBuffer.reset();
       m_Frames[i].TilePointLightCounts.reset();
       m_Frames[i].TilePointLightIndices.reset();
       m_Frames[i].TileSpotLightCounts.reset();
@@ -121,13 +248,24 @@ void Renderer::ShutDown() {
 
     m_DebugLinePipeline.Destroy(m_Context->Device);
     m_OutlinePipeline.Destroy(m_Context->Device);
+    m_SelectionMaskPipeline.Destroy(m_Context->Device);
+    m_DirectionalShadowPipeline.Destroy(m_Context->Device);
     m_GridPipeline.Destroy(m_Context->Device);
     m_ToneMappingPipeline.Destroy(m_Context->Device);
     m_TiledLightCullingPipeline.Destroy(m_Context->Device);
     m_DeferredLightingPipeline.Destroy(m_Context->Device);
     m_GBufferDebugPipeline.Destroy(m_Context->Device);
-    m_GBufferPipeline.Destroy(m_Context->Device);
-    m_ForwardPipeline.Destroy(m_Context->Device);
+    for (auto &[materialTemplate, pipeline] : m_GBufferPipelines) {
+      pipeline->Destroy(m_Context->Device);
+    }
+    m_GBufferPipelines.clear();
+    for (auto &[materialTemplate, pipeline] : m_TransparentPipelines) {
+      pipeline->Destroy(m_Context->Device);
+    }
+    m_TransparentPipelines.clear();
+    m_MaterialUploadData.clear();
+    m_PointLightUploadData.clear();
+    m_SpotLightUploadData.clear();
   }
 }
 
@@ -147,7 +285,19 @@ void Renderer::Render(const RenderWorld &renderWorld, const RenderView &view) {
     throw std::runtime_error("Failed to Wait on Draw Fence");
   }
 
+  if (vkResetDescriptorPool(m_Context->Device,
+                            m_MaterialDescriptorPools[m_FrameIndex],
+                            0) != VK_SUCCESS) {
+    throw std::runtime_error("Failed to reset material descriptor pool");
+  }
+
+  UpdateDirectionalShadowData(renderWorld, view);
+  UpdateSpotShadowData(renderWorld);
+  UpdatePointShadowData(renderWorld);
+  UpdateMaterialShaderData(renderWorld, view);
   UpdateLightBuffers(renderWorld);
+  PrepareGBufferPipelines(renderWorld);
+  PrepareTransparentPipelines(renderWorld);
 
   if (HasRenderFeature(view.Features, RenderFeature::DEBUG_LINES) &&
       !view.DebugLines.empty()) {
@@ -174,11 +324,19 @@ void Renderer::Render(const RenderWorld &renderWorld, const RenderView &view) {
     FrameData &frame = BeginFrame();
 
     if (HasRenderFeature(view.Features, RenderFeature::SCENE)) {
+      if (view.GBufferView == GBufferDebugView::LIT)
+        RecordDirectionalShadowPass(frame, renderWorld);
+      if (view.GBufferView == GBufferDebugView::LIT)
+        RecordSpotShadowPass(frame, renderWorld);
+      if (view.GBufferView == GBufferDebugView::LIT)
+        RecordPointShadowPass(frame, renderWorld);
+
       RecordGBufferPass(frame, renderWorld);
 
       if (view.GBufferView == GBufferDebugView::LIT) {
         RecordTiledLightCullingPass(frame, renderWorld, view);
         RecordDeferredLightingPass(frame, renderWorld, view);
+        RecordTransparentPass(frame, renderWorld);
         RecordToneMappingPass(frame, view);
       } else {
         RecordGBufferDebugPass(frame, view);
@@ -191,6 +349,9 @@ void Renderer::Render(const RenderWorld &renderWorld, const RenderView &view) {
     if (HasRenderFeature(view.Features, RenderFeature::DEBUG_LINES) &&
         !view.DebugLines.empty())
       RecordDebugLinePass(frame, view);
+
+    if (HasRenderFeature(view.Features, RenderFeature::SELECTION_OUTLINE))
+      RecordSelectionMaskPass(frame, renderWorld, view);
 
     if (HasRenderFeature(view.Features, RenderFeature::SELECTION_OUTLINE))
       RecordOutlinePass(frame, view);
@@ -312,6 +473,119 @@ void Renderer::CreateHDRSceneColorImages() {
     frame.SceneColor.Color = Image(m_Context, sceneColorSpec);
 }
 
+void Renderer::CreateSelectionMaskImages() {
+  ImageSpec selectionMaskSpec{
+      .Width = m_Context->Swapchain.Extent.width,
+      .Height = m_Context->Swapchain.Extent.height,
+      .MipLevels = 1,
+      .Format = GBuffer::EntityIDFormat,
+      .Usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .Aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+  };
+
+  for (FrameData &frame : m_Frames)
+    frame.SelectionMask = Image(m_Context, selectionMaskSpec);
+}
+
+void Renderer::CreateDirectionalShadowResources() {
+  ImageSpec shadowMapSpec{
+      .Width = DIRECTIONAL_SHADOW_RESOLUTION,
+      .Height = DIRECTIONAL_SHADOW_RESOLUTION,
+      .MipLevels = 1,
+      .Format = GBuffer::DepthFormat,
+      .Usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .Aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+  };
+
+  for (FrameData &frame : m_Frames) {
+    frame.DirectionalShadowMap = Image(m_Context, shadowMapSpec);
+    frame.DirectionalShadowBuffer =
+        MakeScope<UniformBuffer>(m_Context, sizeof(DirectionalShadowData));
+  }
+
+  VkSamplerCreateInfo samplerInfo{
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_NEAREST,
+      .minFilter = VK_FILTER_NEAREST,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .compareEnable = VK_TRUE,
+      .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+      .minLod = 0.0f,
+      .maxLod = 0.0f,
+      .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+  };
+
+  if (vkCreateSampler(m_Context->Device, &samplerInfo, nullptr,
+                      &m_DirectionalShadowSampler) != VK_SUCCESS) {
+    throw std::runtime_error("Failed to create directional shadow sampler");
+  }
+}
+
+void Renderer::CreateSpotShadowResources() {
+  ImageSpec shadowMapSpec{
+      .Width = SPOT_SHADOW_RESOLUTION,
+      .Height = SPOT_SHADOW_RESOLUTION,
+      .MipLevels = 1,
+      .Format = GBuffer::DepthFormat,
+      .Usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .Aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .ArrayLayers = MAX_SPOT_SHADOWS,
+      .ViewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+      .CreateLayerViews = true,
+  };
+
+  for (FrameData &frame : m_Frames) {
+    frame.SpotShadowMaps = Image(m_Context, shadowMapSpec);
+    frame.SpotShadowBuffer =
+        MakeScope<UniformBuffer>(m_Context, sizeof(SpotShadowData));
+  }
+}
+
+void Renderer::CreatePointShadowResources() {
+  ImageSpec shadowMapSpec{
+      .Width = POINT_SHADOW_RESOLUTION,
+      .Height = POINT_SHADOW_RESOLUTION,
+      .MipLevels = 1,
+      .Format = GBuffer::DepthFormat,
+      .Usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .Aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .ArrayLayers = MAX_POINT_SHADOWS * 6,
+      .ViewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+      .CreateLayerViews = true,
+      .Flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+  };
+
+  for (FrameData &frame : m_Frames) {
+    frame.PointShadowMaps = Image(m_Context, shadowMapSpec);
+    frame.PointShadowBuffer =
+        MakeScope<UniformBuffer>(m_Context, sizeof(PointShadowData));
+  }
+
+  const VkSamplerCreateInfo samplerInfo{
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_NEAREST,
+      .minFilter = VK_FILTER_NEAREST,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .compareEnable = VK_TRUE,
+      .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+      .minLod = 0.0f,
+      .maxLod = 0.0f,
+  };
+  if (vkCreateSampler(m_Context->Device, &samplerInfo, nullptr,
+                      &m_PointShadowSampler) != VK_SUCCESS) {
+    throw std::runtime_error("Failed to create point shadow sampler");
+  }
+}
+
 void Renderer::CreateLightBuffers() {
   constexpr VkDeviceSize pointLightBufferSize =
       MAX_POINT_LIGHTS * sizeof(PointLightData);
@@ -398,78 +672,223 @@ void Renderer::CreateTextureDescriptorResources() {
   }
 }
 
-void Renderer::CreateForwardPipeline() {
-
-  // Shader Stages
-  auto *shader = m_ResourceManager->Load<Shader>("test");
-
-  // Vertex Input
-  auto meshVertex = MeshVertex::GetLayout();
-
-  // Color Blending
-  VkPipelineColorBlendAttachmentState colorBlendAttachment{
-      .blendEnable = VK_TRUE,
-      .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
-      .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-      .colorBlendOp = VK_BLEND_OP_ADD,
-      .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-      .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
-      .alphaBlendOp = VK_BLEND_OP_ADD,
-      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
-  };
-
-  VkPipelineColorBlendAttachmentState pickingBlendAttachment{
-      .blendEnable = VK_FALSE,
-      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT,
-  };
-
-  std::vector<VkPipelineColorBlendAttachmentState> blendAttachments = {
-      colorBlendAttachment,
-      pickingBlendAttachment,
-  };
-
-  VkPipelineColorBlendStateCreateInfo colorBlendInfo{
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-      .logicOpEnable = VK_FALSE,
-      .logicOp = VK_LOGIC_OP_COPY,
-      .attachmentCount = static_cast<uint32_t>(blendAttachments.size()),
-      .pAttachments = blendAttachments.data(),
-  };
-
-  // Pipeline Layout
-  VkPushConstantRange pushConstantRange{
+void Renderer::CreateMaterialShaderResources() {
+  VkDescriptorSetLayoutBinding frameBinding{
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-      .offset = 0,
-      .size = sizeof(MeshPushConstants),
   };
-
-  std::vector<VkFormat> colorFormats = {
-      m_Context->Swapchain.Format,
-      GBuffer::EntityIDFormat,
+  VkDescriptorSetLayoutCreateInfo frameLayoutInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &frameBinding,
   };
+  if (vkCreateDescriptorSetLayout(m_Context->Device, &frameLayoutInfo, nullptr,
+                                  &m_MaterialFrameDescriptorSetLayout) !=
+      VK_SUCCESS) {
+    throw std::runtime_error("Failed to create material frame set layout");
+  }
 
-  PipelineDescription description{
-      .VertexShader = shader->GetVertexShaderModule(),
-      .FragmentShader = shader->GetFragmentShaderModule(),
-      .VertexBinding = meshVertex.GetBindingDescription(),
-      .VertexAttributes = meshVertex.GetAttributeDescriptions(),
-      .CullMode = VK_CULL_MODE_BACK_BIT,
-      .DepthTest = VK_TRUE,
-      .DepthWrite = VK_TRUE,
-      .DepthFormat = GBuffer::DepthFormat,
-      .ColorFormats = colorFormats,
-      .BlendAttachments = blendAttachments,
-      .DescriptorSetLayouts = {m_TextureDescriptorSetLayout},
-      .PushConstantRanges = {pushConstantRange},
+  VkDescriptorPoolSize framePoolSize{
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = MAX_FRAMES_IN_FLIGHT,
   };
+  VkDescriptorPoolCreateInfo framePoolInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = MAX_FRAMES_IN_FLIGHT,
+      .poolSizeCount = 1,
+      .pPoolSizes = &framePoolSize,
+  };
+  if (vkCreateDescriptorPool(m_Context->Device, &framePoolInfo, nullptr,
+                             &m_MaterialFrameDescriptorPool) != VK_SUCCESS) {
+    throw std::runtime_error("Failed to create material frame descriptor pool");
+  }
 
-  m_ForwardPipeline.Init(m_Context->Device, description);
+  std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> frameLayouts;
+  frameLayouts.fill(m_MaterialFrameDescriptorSetLayout);
+  VkDescriptorSetAllocateInfo frameAllocateInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = m_MaterialFrameDescriptorPool,
+      .descriptorSetCount = MAX_FRAMES_IN_FLIGHT,
+      .pSetLayouts = frameLayouts.data(),
+  };
+  if (vkAllocateDescriptorSets(m_Context->Device, &frameAllocateInfo,
+                               m_MaterialFrameDescriptorSets.data()) !=
+      VK_SUCCESS) {
+    throw std::runtime_error(
+        "Failed to allocate material frame descriptor sets");
+  }
+
+  std::array<VkDescriptorSetLayoutBinding, 2> materialBindings{
+      VkDescriptorSetLayoutBinding{
+          .binding = 0,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .descriptorCount = 1,
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+      VkDescriptorSetLayoutBinding{
+          .binding = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .descriptorCount = 1,
+          .stageFlags =
+              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+  };
+  VkDescriptorSetLayoutCreateInfo materialLayoutInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = static_cast<uint32_t>(materialBindings.size()),
+      .pBindings = materialBindings.data(),
+  };
+  if (vkCreateDescriptorSetLayout(m_Context->Device, &materialLayoutInfo,
+                                  nullptr, &m_MaterialDescriptorSetLayout) !=
+      VK_SUCCESS) {
+    throw std::runtime_error("Failed to create material descriptor set layout");
+  }
+
+  constexpr VkDeviceSize materialBufferSize =
+      sizeof(GPUMaterialData) * MAX_RENDER_OBJECTS;
+  for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+    FrameData &frame = m_Frames[i];
+    frame.MaterialFrameBuffer =
+        MakeScope<UniformBuffer>(m_Context, sizeof(MaterialFrameData));
+    frame.MaterialBuffer =
+        MakeScope<StorageBuffer>(m_Context, materialBufferSize);
+
+    VkDescriptorBufferInfo frameBufferInfo{
+        .buffer = frame.MaterialFrameBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(MaterialFrameData),
+    };
+    VkWriteDescriptorSet frameWrite{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_MaterialFrameDescriptorSets[i],
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &frameBufferInfo,
+    };
+    vkUpdateDescriptorSets(m_Context->Device, 1, &frameWrite, 0, nullptr);
+
+    std::array<VkDescriptorPoolSize, 2> materialPoolSizes{
+        VkDescriptorPoolSize{
+            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = MAX_RENDER_OBJECTS,
+        },
+        VkDescriptorPoolSize{
+            .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = MAX_RENDER_OBJECTS,
+        },
+    };
+    VkDescriptorPoolCreateInfo materialPoolInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = MAX_RENDER_OBJECTS,
+        .poolSizeCount = static_cast<uint32_t>(materialPoolSizes.size()),
+        .pPoolSizes = materialPoolSizes.data(),
+    };
+    if (vkCreateDescriptorPool(m_Context->Device, &materialPoolInfo, nullptr,
+                               &m_MaterialDescriptorPools[i]) != VK_SUCCESS) {
+      throw std::runtime_error("Failed to create material descriptor pool");
+    }
+  }
+
+  m_MaterialUploadData.reserve(MAX_RENDER_OBJECTS);
 }
 
 void Renderer::CreateGBufferPipeline() {
-  auto *shader = m_ResourceManager->Load<Shader>("gbuffer");
+  const MaterialTemplate *standardTemplate =
+      m_ResourceManager->GetMaterialTemplateRegistry().Find(
+          BuiltInMaterialTemplates::StandardPBRName);
+  if (!standardTemplate) {
+    throw std::runtime_error("StandardPBR material template is not registered");
+  }
+
+  GetOrCreateGBufferPipeline(*standardTemplate);
+}
+
+const MaterialTemplate *
+Renderer::ResolveMaterialTemplate(const RenderObject &object) const {
+  if (object.Material) {
+    return &object.Material->GetTemplate();
+  }
+
+  return m_ResourceManager->GetMaterialTemplateRegistry().Find(
+      BuiltInMaterialTemplates::StandardPBRName);
+}
+
+void Renderer::PrepareGBufferPipelines(const RenderWorld &renderWorld) {
+  for (const RenderObject &object : renderWorld.OpaqueObjects) {
+    const MaterialTemplate *materialTemplate = ResolveMaterialTemplate(object);
+    if (!materialTemplate) {
+      throw std::runtime_error(
+          "Render object has no material and StandardPBR is unavailable");
+    }
+
+    if (materialTemplate->GetRenderDomain() ==
+        MaterialRenderDomain::DeferredOpaque) {
+      GetOrCreateGBufferPipeline(*materialTemplate);
+    }
+  }
+}
+
+Pipeline &
+Renderer::GetOrCreateGBufferPipeline(const MaterialTemplate &materialTemplate) {
+  const auto existingPipeline = m_GBufferPipelines.find(&materialTemplate);
+  if (existingPipeline != m_GBufferPipelines.end()) {
+    return *existingPipeline->second;
+  }
+
+  if (!materialTemplate.IsValid()) {
+    throw std::runtime_error(
+        "Cannot create a pipeline for an invalid material");
+  }
+  if (materialTemplate.GetRenderDomain() !=
+      MaterialRenderDomain::DeferredOpaque) {
+    throw std::runtime_error(
+        "G-buffer pipelines require a deferred opaque material");
+  }
+
+  const MaterialTemplateDescription &materialDescription =
+      materialTemplate.GetDescription();
+  if (!materialDescription.CustomResources.empty()) {
+    throw std::runtime_error(
+        "Custom descriptor set 2 resources are not implemented yet");
+  }
+
+  auto *shader = m_ResourceManager->Load<Shader>(
+      std::string(materialTemplate.GetShaderID()));
+  if (!shader) {
+    throw std::runtime_error("Failed to load material shader: " +
+                             std::string(materialTemplate.GetShaderID()));
+  }
+
   auto meshVertex = MeshVertex::GetLayout();
+
+  VkCullModeFlags cullMode = VK_CULL_MODE_BACK_BIT;
+  switch (materialDescription.PipelineState.CullMode) {
+  case MaterialCullMode::None:
+    cullMode = VK_CULL_MODE_NONE;
+    break;
+  case MaterialCullMode::Front:
+    cullMode = VK_CULL_MODE_FRONT_BIT;
+    break;
+  case MaterialCullMode::Back:
+    cullMode = VK_CULL_MODE_BACK_BIT;
+    break;
+  }
+
+  VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  switch (materialDescription.PipelineState.Topology) {
+  case MaterialPrimitiveTopology::TriangleList:
+    topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    break;
+  case MaterialPrimitiveTopology::TriangleStrip:
+    topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    break;
+  case MaterialPrimitiveTopology::LineList:
+    topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    break;
+  }
 
   VkPipelineColorBlendAttachmentState materialBlendAttachment{
       .blendEnable = VK_FALSE,
@@ -485,7 +904,7 @@ void Renderer::CreateGBufferPipeline() {
   VkPushConstantRange pushConstantRange{
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
       .offset = 0,
-      .size = sizeof(MeshPushConstants),
+      .size = sizeof(MaterialObjectPushConstants),
   };
 
   PipelineDescription description{
@@ -493,9 +912,9 @@ void Renderer::CreateGBufferPipeline() {
       .FragmentShader = shader->GetFragmentShaderModule(),
       .VertexBinding = meshVertex.GetBindingDescription(),
       .VertexAttributes = meshVertex.GetAttributeDescriptions(),
-      .CullMode = VK_CULL_MODE_BACK_BIT,
-      .DepthTest = VK_TRUE,
-      .DepthWrite = VK_TRUE,
+      .CullMode = cullMode,
+      .DepthTest = materialDescription.PipelineState.DepthTest,
+      .DepthWrite = materialDescription.PipelineState.DepthWrite,
       .DepthFormat = GBuffer::DepthFormat,
       .ColorFormats =
           {
@@ -509,11 +928,165 @@ void Renderer::CreateGBufferPipeline() {
               materialBlendAttachment,
               entityIDBlendAttachment,
           },
-      .DescriptorSetLayouts = {m_TextureDescriptorSetLayout},
+      .DescriptorSetLayouts = {m_MaterialFrameDescriptorSetLayout,
+                               m_MaterialDescriptorSetLayout},
       .PushConstantRanges = {pushConstantRange},
+      .Topology = topology,
   };
 
-  m_GBufferPipeline.Init(m_Context->Device, description);
+  Scope<Pipeline> pipeline = MakeScope<Pipeline>();
+  try {
+    pipeline->Init(m_Context->Device, description);
+  } catch (...) {
+    pipeline->Destroy(m_Context->Device);
+    throw;
+  }
+
+  Pipeline &result = *pipeline;
+  m_GBufferPipelines.emplace(&materialTemplate, std::move(pipeline));
+  return result;
+}
+
+void Renderer::PrepareTransparentPipelines(const RenderWorld &renderWorld) {
+  for (const RenderObject &object : renderWorld.TransparentObjects) {
+    const MaterialTemplate *materialTemplate = ResolveMaterialTemplate(object);
+    if (!materialTemplate) {
+      throw std::runtime_error("Transparent render object has no material");
+    }
+
+    GetOrCreateTransparentPipeline(*materialTemplate);
+  }
+}
+
+Pipeline &Renderer::GetOrCreateTransparentPipeline(
+    const MaterialTemplate &materialTemplate) {
+  const auto existingPipeline = m_TransparentPipelines.find(&materialTemplate);
+  if (existingPipeline != m_TransparentPipelines.end()) {
+    return *existingPipeline->second;
+  }
+
+  if (!materialTemplate.IsValid()) {
+    throw std::runtime_error(
+        "Cannot create a transparent pipeline for an invalid material");
+  }
+  if (materialTemplate.GetRenderDomain() !=
+      MaterialRenderDomain::ForwardTransparent) {
+    throw std::runtime_error(
+        "Transparent pipelines require a forward transparent material");
+  }
+
+  const MaterialTemplateDescription &materialDescription =
+      materialTemplate.GetDescription();
+  if (!materialDescription.CustomResources.empty()) {
+    throw std::runtime_error(
+        "Custom descriptor set 2 resources are not implemented yet");
+  }
+
+  auto *shader = m_ResourceManager->Load<Shader>(
+      std::string(materialTemplate.GetShaderID()));
+  if (!shader) {
+    throw std::runtime_error("Failed to load transparent material shader: " +
+                             std::string(materialTemplate.GetShaderID()));
+  }
+
+  VkCullModeFlags cullMode = VK_CULL_MODE_BACK_BIT;
+  switch (materialDescription.PipelineState.CullMode) {
+  case MaterialCullMode::None:
+    cullMode = VK_CULL_MODE_NONE;
+    break;
+  case MaterialCullMode::Front:
+    cullMode = VK_CULL_MODE_FRONT_BIT;
+    break;
+  case MaterialCullMode::Back:
+    cullMode = VK_CULL_MODE_BACK_BIT;
+    break;
+  }
+
+  VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  switch (materialDescription.PipelineState.Topology) {
+  case MaterialPrimitiveTopology::TriangleList:
+    topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    break;
+  case MaterialPrimitiveTopology::TriangleStrip:
+    topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    break;
+  case MaterialPrimitiveTopology::LineList:
+    topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    break;
+  }
+
+  VkPipelineColorBlendAttachmentState blendAttachment{
+      .blendEnable = VK_TRUE,
+      .colorBlendOp = VK_BLEND_OP_ADD,
+      .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+      .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      .alphaBlendOp = VK_BLEND_OP_ADD,
+      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+  };
+
+  switch (materialDescription.PipelineState.BlendMode) {
+  case MaterialBlendMode::Opaque:
+    blendAttachment.blendEnable = VK_FALSE;
+    blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    break;
+  case MaterialBlendMode::Alpha:
+    blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    break;
+  case MaterialBlendMode::PremultipliedAlpha:
+    blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    break;
+  case MaterialBlendMode::Additive:
+    blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    break;
+  }
+
+  VkPipelineColorBlendAttachmentState entityIDAttachment{
+      .blendEnable = VK_FALSE,
+      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT,
+  };
+
+  VkPushConstantRange pushConstantRange{
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .offset = 0,
+      .size = sizeof(MaterialObjectPushConstants),
+  };
+
+  const auto meshVertex = MeshVertex::GetLayout();
+  PipelineDescription description{
+      .VertexShader = shader->GetVertexShaderModule(),
+      .FragmentShader = shader->GetFragmentShaderModule(),
+      .VertexBinding = meshVertex.GetBindingDescription(),
+      .VertexAttributes = meshVertex.GetAttributeDescriptions(),
+      .CullMode = cullMode,
+      .DepthTest = materialDescription.PipelineState.DepthTest,
+      .DepthWrite = materialDescription.PipelineState.DepthWrite,
+      .DepthFormat = GBuffer::DepthFormat,
+      .ColorFormats = {HDRSceneColor::Format, GBuffer::EntityIDFormat},
+      .BlendAttachments = {blendAttachment, entityIDAttachment},
+      .DescriptorSetLayouts = {m_MaterialFrameDescriptorSetLayout,
+                               m_MaterialDescriptorSetLayout,
+                               m_TransparentSceneDescriptorSetLayout},
+      .PushConstantRanges = {pushConstantRange},
+      .Topology = topology,
+  };
+
+  Scope<Pipeline> pipeline = MakeScope<Pipeline>();
+  try {
+    pipeline->Init(m_Context->Device, description);
+  } catch (...) {
+    pipeline->Destroy(m_Context->Device);
+    throw;
+  }
+
+  Pipeline &result = *pipeline;
+  m_TransparentPipelines.emplace(&materialTemplate, std::move(pipeline));
+  return result;
 }
 
 void Renderer::CreateGBufferDescriptorResources() {
@@ -531,7 +1104,7 @@ void Renderer::CreateGBufferDescriptorResources() {
     throw std::runtime_error("Failed To Create GBuffer Debug Sampler");
   }
 
-  std::array<VkDescriptorSetLayoutBinding, 10> bindings{};
+  std::array<VkDescriptorSetLayoutBinding, 16> bindings{};
   for (uint32_t i = 0; i < 4; ++i) {
     bindings[i] = {
         .binding = i,
@@ -576,6 +1149,42 @@ void Renderer::CreateGBufferDescriptorResources() {
       .descriptorCount = 1,
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
   };
+  bindings[10] = {
+      .binding = 10,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[11] = {
+      .binding = 11,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[12] = {
+      .binding = 12,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[13] = {
+      .binding = 13,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[14] = {
+      .binding = 14,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[15] = {
+      .binding = 15,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
 
   VkDescriptorSetLayoutCreateInfo layoutInfo{
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -590,14 +1199,18 @@ void Renderer::CreateGBufferDescriptorResources() {
         "Failed To Create GBuffer Debug Descriptor Set Layout");
   }
 
-  std::array<VkDescriptorPoolSize, 2> poolSizes{
+  std::array<VkDescriptorPoolSize, 3> poolSizes{
       VkDescriptorPoolSize{
           .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          .descriptorCount = MAX_FRAMES_IN_FLIGHT * 4,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT * 7,
       },
       VkDescriptorPoolSize{
           .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
           .descriptorCount = MAX_FRAMES_IN_FLIGHT * 6,
+      },
+      VkDescriptorPoolSize{
+          .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT * 3,
       },
   };
   VkDescriptorPoolCreateInfo poolInfo{
@@ -629,6 +1242,109 @@ void Renderer::CreateGBufferDescriptorResources() {
   }
 
   UpdateGBufferDescriptorSets();
+}
+
+void Renderer::CreateTransparentSceneDescriptorResources() {
+  std::array<VkDescriptorSetLayoutBinding, 12> bindings{};
+  for (uint32_t bindingIndex = 0; bindingIndex < 6; ++bindingIndex) {
+    bindings[bindingIndex] = {
+        .binding = bindingIndex,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+    };
+  }
+  bindings[6] = {
+      .binding = 6,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[7] = {
+      .binding = 7,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[8] = {
+      .binding = MaterialShaderContract::SceneSpotShadowDataBinding,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[9] = {
+      .binding = MaterialShaderContract::SceneSpotShadowMapBinding,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[10] = {
+      .binding = MaterialShaderContract::ScenePointShadowDataBinding,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  bindings[11] = {
+      .binding = MaterialShaderContract::ScenePointShadowMapBinding,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+
+  VkDescriptorSetLayoutCreateInfo layoutInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = static_cast<uint32_t>(bindings.size()),
+      .pBindings = bindings.data(),
+  };
+  if (vkCreateDescriptorSetLayout(m_Context->Device, &layoutInfo, nullptr,
+                                  &m_TransparentSceneDescriptorSetLayout) !=
+      VK_SUCCESS) {
+    throw std::runtime_error(
+        "Failed to create transparent scene descriptor set layout");
+  }
+
+  std::array<VkDescriptorPoolSize, 3> poolSizes{
+      VkDescriptorPoolSize{
+          .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT * 6,
+      },
+      VkDescriptorPoolSize{
+          .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT * 3,
+      },
+      VkDescriptorPoolSize{
+          .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT * 3,
+      },
+  };
+  VkDescriptorPoolCreateInfo poolInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = MAX_FRAMES_IN_FLIGHT,
+      .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+      .pPoolSizes = poolSizes.data(),
+  };
+  if (vkCreateDescriptorPool(m_Context->Device, &poolInfo, nullptr,
+                             &m_TransparentSceneDescriptorPool) != VK_SUCCESS) {
+    throw std::runtime_error(
+        "Failed to create transparent scene descriptor pool");
+  }
+
+  std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> layouts;
+  layouts.fill(m_TransparentSceneDescriptorSetLayout);
+  VkDescriptorSetAllocateInfo allocateInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = m_TransparentSceneDescriptorPool,
+      .descriptorSetCount = MAX_FRAMES_IN_FLIGHT,
+      .pSetLayouts = layouts.data(),
+  };
+  if (vkAllocateDescriptorSets(m_Context->Device, &allocateInfo,
+                               m_TransparentSceneDescriptorSets.data()) !=
+      VK_SUCCESS) {
+    throw std::runtime_error(
+        "Failed to allocate transparent scene descriptor sets");
+  }
+
+  UpdateTransparentSceneDescriptorSets();
 }
 
 void Renderer::CreateGBufferDebugPipeline() {
@@ -880,6 +1596,68 @@ void Renderer::CreateOutlinePipeline() {
   m_OutlinePipeline.Init(m_Context->Device, description);
 }
 
+void Renderer::CreateDirectionalShadowPipeline() {
+  auto *shader = m_ResourceManager->Load<Shader>("directional_shadow");
+  const auto meshVertex = MeshVertex::GetLayout();
+
+  VkPushConstantRange pushConstantRange{
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+      .offset = 0,
+      .size = sizeof(DirectionalShadowPushConstants),
+  };
+
+  PipelineDescription description{
+      .VertexShader = shader->GetVertexShaderModule(),
+      .FragmentShader = shader->GetFragmentShaderModule(),
+      .VertexBinding = meshVertex.GetBindingDescription(),
+      .VertexAttributes = meshVertex.GetAttributeDescriptions(),
+      .CullMode = VK_CULL_MODE_BACK_BIT,
+      .DepthTest = VK_TRUE,
+      .DepthWrite = VK_TRUE,
+      .DepthFormat = GBuffer::DepthFormat,
+      .DepthBias = VK_TRUE,
+      .DepthBiasConstant = 1.25f,
+      .DepthBiasSlope = 1.75f,
+      .PushConstantRanges = {pushConstantRange},
+      .Topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+  };
+
+  m_DirectionalShadowPipeline.Init(m_Context->Device, description);
+}
+
+void Renderer::CreateSelectionMaskPipeline() {
+  auto *shader = m_ResourceManager->Load<Shader>("selection_mask");
+  const auto meshVertex = MeshVertex::GetLayout();
+
+  VkPipelineColorBlendAttachmentState maskAttachment{
+      .blendEnable = VK_FALSE,
+      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT,
+  };
+
+  VkPushConstantRange pushConstantRange{
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .offset = 0,
+      .size = sizeof(MaterialObjectPushConstants),
+  };
+
+  PipelineDescription description{
+      .VertexShader = shader->GetVertexShaderModule(),
+      .FragmentShader = shader->GetFragmentShaderModule(),
+      .VertexBinding = meshVertex.GetBindingDescription(),
+      .VertexAttributes = meshVertex.GetAttributeDescriptions(),
+      .CullMode = VK_CULL_MODE_NONE,
+      .DepthTest = VK_FALSE,
+      .DepthWrite = VK_FALSE,
+      .ColorFormats = {GBuffer::EntityIDFormat},
+      .BlendAttachments = {maskAttachment},
+      .DescriptorSetLayouts = {m_MaterialFrameDescriptorSetLayout},
+      .PushConstantRanges = {pushConstantRange},
+      .Topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+  };
+
+  m_SelectionMaskPipeline.Init(m_Context->Device, description);
+}
+
 void Renderer::CreateOutlineDescriptorResources() {
   VkSamplerCreateInfo samplerInfo{
       .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1036,7 +1814,8 @@ void Renderer::TransitionImageLayout(VkCommandBuffer cmd, VkImage image,
                                      VkAccessFlags2 srcAccessMask,
                                      VkAccessFlags2 dstAccessMask,
                                      VkPipelineStageFlags2 srcStageMask,
-                                     VkPipelineStageFlags2 dstStageMask) const {
+                                     VkPipelineStageFlags2 dstStageMask,
+                                     uint32_t layerCount) const {
   VkImageMemoryBarrier2 barrier{
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = srcStageMask,
@@ -1053,7 +1832,7 @@ void Renderer::TransitionImageLayout(VkCommandBuffer cmd, VkImage image,
           .baseMipLevel = 0,
           .levelCount = 1,
           .baseArrayLayer = 0,
-          .layerCount = 1,
+          .layerCount = layerCount,
       },
   };
   VkDependencyInfo dependencyInfo{
@@ -1090,6 +1869,320 @@ void Renderer::EndFrame(FrameData &frame) {
       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
   vkEndCommandBuffer(frame.CommandBuffer);
+}
+
+void Renderer::RecordDirectionalShadowPass(FrameData &frame,
+                                           const RenderWorld &renderWorld) {
+  ZoneScopedN("Record Directional Shadow Pass");
+
+  if (m_DirectionalShadowData.Settings.x < 0.5f) {
+    TransitionImageLayout(
+        frame.CommandBuffer, frame.DirectionalShadowMap.GetImage(),
+        VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, {},
+        VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    return;
+  }
+
+  TransitionImageLayout(frame.CommandBuffer,
+                        frame.DirectionalShadowMap.GetImage(),
+                        VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, {},
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
+
+  VkClearValue clearDepth{
+      .depthStencil = {1.0f, 0},
+  };
+  VkRenderingAttachmentInfo depthAttachment{
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = frame.DirectionalShadowMap.GetView(),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = clearDepth,
+  };
+  VkRenderingInfo renderingInfo{
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0},
+                     .extent = {DIRECTIONAL_SHADOW_RESOLUTION,
+                                DIRECTIONAL_SHADOW_RESOLUTION}},
+      .layerCount = 1,
+      .pDepthAttachment = &depthAttachment,
+  };
+
+  vkCmdBeginRendering(frame.CommandBuffer, &renderingInfo);
+
+  VkViewport viewport{
+      .x = 0.0f,
+      .y = 0.0f,
+      .width = static_cast<float>(DIRECTIONAL_SHADOW_RESOLUTION),
+      .height = static_cast<float>(DIRECTIONAL_SHADOW_RESOLUTION),
+      .minDepth = 0.0f,
+      .maxDepth = 1.0f,
+  };
+  vkCmdSetViewport(frame.CommandBuffer, 0, 1, &viewport);
+
+  VkRect2D scissor{
+      .offset = {0, 0},
+      .extent = {DIRECTIONAL_SHADOW_RESOLUTION, DIRECTIONAL_SHADOW_RESOLUTION},
+  };
+  vkCmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
+  vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    m_DirectionalShadowPipeline.Handle);
+
+  for (const RenderObject &object : renderWorld.OpaqueObjects) {
+    if (!object.MeshResource)
+      continue;
+
+    DirectionalShadowPushConstants push{
+        .ViewProjection = m_DirectionalShadowData.ViewProjection,
+        .Model = object.Transform,
+    };
+    vkCmdPushConstants(frame.CommandBuffer, m_DirectionalShadowPipeline.Layout,
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+
+    VkBuffer vertexBuffer = object.MeshResource->GetVertexBuffer()->Get();
+    constexpr VkDeviceSize vertexOffset = 0;
+    vkCmdBindVertexBuffers(frame.CommandBuffer, 0, 1, &vertexBuffer,
+                           &vertexOffset);
+    vkCmdBindIndexBuffer(frame.CommandBuffer,
+                         object.MeshResource->GetIndexBuffer()->Get(), 0,
+                         object.MeshResource->GetIndexBuffer()->GetIndexType());
+    vkCmdDrawIndexed(frame.CommandBuffer, object.MeshResource->GetIndexCount(),
+                     1, 0, 0, 0);
+  }
+
+  vkCmdEndRendering(frame.CommandBuffer);
+
+  TransitionImageLayout(frame.CommandBuffer,
+                        frame.DirectionalShadowMap.GetImage(),
+                        VK_IMAGE_ASPECT_DEPTH_BIT,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+}
+
+void Renderer::RecordSpotShadowPass(FrameData &frame,
+                                    const RenderWorld &renderWorld) {
+  ZoneScopedN("Record Spot Shadow Pass");
+
+  const uint32_t shadowCount = static_cast<uint32_t>(
+      glm::clamp(m_SpotShadowData.Settings.x, 0.0f,
+                 static_cast<float>(MAX_SPOT_SHADOWS)));
+  if (shadowCount == 0) {
+    TransitionImageLayout(
+        frame.CommandBuffer, frame.SpotShadowMaps.GetImage(),
+        VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, {},
+        VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, MAX_SPOT_SHADOWS);
+    return;
+  }
+
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.SpotShadowMaps.GetImage(),
+      VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, {},
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      MAX_SPOT_SHADOWS);
+
+  const VkViewport viewport{
+      .x = 0.0f,
+      .y = 0.0f,
+      .width = static_cast<float>(SPOT_SHADOW_RESOLUTION),
+      .height = static_cast<float>(SPOT_SHADOW_RESOLUTION),
+      .minDepth = 0.0f,
+      .maxDepth = 1.0f,
+  };
+  const VkRect2D scissor{
+      .offset = {0, 0},
+      .extent = {SPOT_SHADOW_RESOLUTION, SPOT_SHADOW_RESOLUTION},
+  };
+  const VkClearValue clearDepth{
+      .depthStencil = {1.0f, 0},
+  };
+
+  vkCmdSetViewport(frame.CommandBuffer, 0, 1, &viewport);
+  vkCmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
+  vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    m_DirectionalShadowPipeline.Handle);
+
+  for (uint32_t shadowSlot = 0; shadowSlot < shadowCount; ++shadowSlot) {
+    const VkRenderingAttachmentInfo depthAttachment{
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = frame.SpotShadowMaps.GetLayerView(shadowSlot),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = clearDepth,
+    };
+    const VkRenderingInfo renderingInfo{
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {.offset = {0, 0},
+                       .extent = {SPOT_SHADOW_RESOLUTION,
+                                  SPOT_SHADOW_RESOLUTION}},
+        .layerCount = 1,
+        .pDepthAttachment = &depthAttachment,
+    };
+
+    vkCmdBeginRendering(frame.CommandBuffer, &renderingInfo);
+    for (const RenderObject &object : renderWorld.OpaqueObjects) {
+      if (!object.MeshResource)
+        continue;
+
+      const DirectionalShadowPushConstants push{
+          .ViewProjection =
+              m_SpotShadowData.ViewProjections[shadowSlot],
+          .Model = object.Transform,
+      };
+      vkCmdPushConstants(frame.CommandBuffer,
+                         m_DirectionalShadowPipeline.Layout,
+                         VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+
+      VkBuffer vertexBuffer = object.MeshResource->GetVertexBuffer()->Get();
+      constexpr VkDeviceSize vertexOffset = 0;
+      vkCmdBindVertexBuffers(frame.CommandBuffer, 0, 1, &vertexBuffer,
+                             &vertexOffset);
+      vkCmdBindIndexBuffer(
+          frame.CommandBuffer,
+          object.MeshResource->GetIndexBuffer()->Get(), 0,
+          object.MeshResource->GetIndexBuffer()->GetIndexType());
+      vkCmdDrawIndexed(frame.CommandBuffer,
+                       object.MeshResource->GetIndexCount(), 1, 0, 0, 0);
+    }
+    vkCmdEndRendering(frame.CommandBuffer);
+  }
+
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.SpotShadowMaps.GetImage(),
+      VK_IMAGE_ASPECT_DEPTH_BIT,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT,
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, MAX_SPOT_SHADOWS);
+}
+
+void Renderer::RecordPointShadowPass(FrameData &frame,
+                                     const RenderWorld &renderWorld) {
+  ZoneScopedN("Record Point Shadow Pass");
+
+  const uint32_t shadowCount = static_cast<uint32_t>(
+      glm::clamp(m_PointShadowData.Settings.x, 0.0f,
+                 static_cast<float>(MAX_POINT_SHADOWS)));
+  if (shadowCount == 0) {
+    TransitionImageLayout(
+        frame.CommandBuffer, frame.PointShadowMaps.GetImage(),
+        VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, {},
+        VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, MAX_POINT_SHADOWS * 6);
+    return;
+  }
+
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.PointShadowMaps.GetImage(),
+      VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, {},
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      MAX_POINT_SHADOWS * 6);
+
+  const VkViewport viewport{
+      .x = 0.0f,
+      .y = 0.0f,
+      .width = static_cast<float>(POINT_SHADOW_RESOLUTION),
+      .height = static_cast<float>(POINT_SHADOW_RESOLUTION),
+      .minDepth = 0.0f,
+      .maxDepth = 1.0f,
+  };
+  const VkRect2D scissor{
+      .offset = {0, 0},
+      .extent = {POINT_SHADOW_RESOLUTION, POINT_SHADOW_RESOLUTION},
+  };
+  const VkClearValue clearDepth{
+      .depthStencil = {1.0f, 0},
+  };
+
+  vkCmdSetViewport(frame.CommandBuffer, 0, 1, &viewport);
+  vkCmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
+  vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    m_DirectionalShadowPipeline.Handle);
+
+  for (uint32_t shadowSlot = 0; shadowSlot < shadowCount; ++shadowSlot) {
+    for (uint32_t face = 0; face < 6; ++face) {
+      const uint32_t layer = shadowSlot * 6 + face;
+      const VkRenderingAttachmentInfo depthAttachment{
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = frame.PointShadowMaps.GetLayerView(layer),
+          .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+          .clearValue = clearDepth,
+      };
+      const VkRenderingInfo renderingInfo{
+          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+          .renderArea = {.offset = {0, 0},
+                         .extent = {POINT_SHADOW_RESOLUTION,
+                                    POINT_SHADOW_RESOLUTION}},
+          .layerCount = 1,
+          .pDepthAttachment = &depthAttachment,
+      };
+
+      vkCmdBeginRendering(frame.CommandBuffer, &renderingInfo);
+      for (const RenderObject &object : renderWorld.OpaqueObjects) {
+        if (!object.MeshResource)
+          continue;
+
+        const DirectionalShadowPushConstants push{
+            .ViewProjection =
+                m_PointShadowViewProjections[shadowSlot][face],
+            .Model = object.Transform,
+        };
+        vkCmdPushConstants(frame.CommandBuffer,
+                           m_DirectionalShadowPipeline.Layout,
+                           VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+
+        VkBuffer vertexBuffer = object.MeshResource->GetVertexBuffer()->Get();
+        constexpr VkDeviceSize vertexOffset = 0;
+        vkCmdBindVertexBuffers(frame.CommandBuffer, 0, 1, &vertexBuffer,
+                               &vertexOffset);
+        vkCmdBindIndexBuffer(
+            frame.CommandBuffer,
+            object.MeshResource->GetIndexBuffer()->Get(), 0,
+            object.MeshResource->GetIndexBuffer()->GetIndexType());
+        vkCmdDrawIndexed(frame.CommandBuffer,
+                         object.MeshResource->GetIndexCount(), 1, 0, 0, 0);
+      }
+      vkCmdEndRendering(frame.CommandBuffer);
+    }
+  }
+
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.PointShadowMaps.GetImage(),
+      VK_IMAGE_ASPECT_DEPTH_BIT,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT,
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, MAX_POINT_SHADOWS * 6);
 }
 
 void Renderer::RecordGBufferPass(FrameData &frame,
@@ -1184,8 +2277,6 @@ void Renderer::RecordGBufferPass(FrameData &frame,
   };
 
   vkCmdBeginRendering(frame.CommandBuffer, &renderingInfo);
-  vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    m_GBufferPipeline.Handle);
 
   VkViewport viewport{
       .x = 0.0f,
@@ -1203,23 +2294,49 @@ void Renderer::RecordGBufferPass(FrameData &frame,
   };
   vkCmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
 
-  for (const RenderObject &object : renderWorld.Objects) {
+  std::unordered_map<Texture *, VkDescriptorSet> materialDescriptorSets;
+  materialDescriptorSets.reserve(renderWorld.OpaqueObjects.size());
+  Pipeline *activePipeline = nullptr;
+
+  for (size_t objectIndex = 0; objectIndex < renderWorld.OpaqueObjects.size();
+       ++objectIndex) {
+    const RenderObject &object = renderWorld.OpaqueObjects[objectIndex];
     if (!object.MeshResource || !object.TextureResource)
       continue;
 
-    MeshPushConstants push{
-        .Mvp = m_ActiveCamera.Proj * m_ActiveCamera.View * object.Transform,
+    const MaterialTemplate *materialTemplate = ResolveMaterialTemplate(object);
+    if (!materialTemplate || materialTemplate->GetRenderDomain() !=
+                                 MaterialRenderDomain::DeferredOpaque) {
+      continue;
+    }
+
+    const auto pipelineIt = m_GBufferPipelines.find(materialTemplate);
+    if (pipelineIt == m_GBufferPipelines.end()) {
+      throw std::runtime_error("Material pipeline was not prepared");
+    }
+
+    Pipeline *objectPipeline = pipelineIt->second.get();
+    if (activePipeline != objectPipeline) {
+      activePipeline = objectPipeline;
+      vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        activePipeline->Handle);
+      vkCmdBindDescriptorSets(
+          frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+          activePipeline->Layout, MaterialShaderContract::FrameDescriptorSet, 1,
+          &m_MaterialFrameDescriptorSets[m_FrameIndex], 0, nullptr);
+    }
+
+    MaterialObjectPushConstants push{
         .Model = object.Transform,
         .Color = object.Color,
-        .EntityID = object.EntityID,
-        .Metallic = object.Metallic,
-        .Roughness = object.Roughness,
+        .Metadata = glm::uvec4(object.EntityID,
+                               static_cast<uint32_t>(objectIndex), 0u, 0u),
     };
 
-    vkCmdPushConstants(frame.CommandBuffer, m_GBufferPipeline.Layout,
+    vkCmdPushConstants(frame.CommandBuffer, activePipeline->Layout,
                        VK_SHADER_STAGE_VERTEX_BIT |
                            VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(MeshPushConstants), &push);
+                       0, sizeof(MaterialObjectPushConstants), &push);
 
     VkBuffer vertexBuffer = object.MeshResource->GetVertexBuffer()->Get();
     constexpr VkDeviceSize vertexOffset = 0;
@@ -1229,16 +2346,61 @@ void Renderer::RecordGBufferPass(FrameData &frame,
                          object.MeshResource->GetIndexBuffer()->Get(), 0,
                          object.MeshResource->GetIndexBuffer()->GetIndexType());
 
-    VkDescriptorSet textureSet = object.TextureResource->GetDescriptorSet();
-    if (textureSet == VK_NULL_HANDLE) {
-      object.TextureResource->CreateDescriptorSet(m_TextureDescriptorPool,
-                                                  m_TextureDescriptorSetLayout);
-      textureSet = object.TextureResource->GetDescriptorSet();
+    VkDescriptorSet materialSet = VK_NULL_HANDLE;
+    const auto existingSet =
+        materialDescriptorSets.find(object.TextureResource);
+    if (existingSet != materialDescriptorSets.end()) {
+      materialSet = existingSet->second;
+    } else {
+      VkDescriptorSetAllocateInfo allocateInfo{
+          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+          .descriptorPool = m_MaterialDescriptorPools[m_FrameIndex],
+          .descriptorSetCount = 1,
+          .pSetLayouts = &m_MaterialDescriptorSetLayout,
+      };
+      if (vkAllocateDescriptorSets(m_Context->Device, &allocateInfo,
+                                   &materialSet) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to allocate material descriptor set");
+      }
+
+      VkDescriptorImageInfo textureInfo{
+          .sampler = object.TextureResource->GetSampler(),
+          .imageView = object.TextureResource->GetImageView(),
+          .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      VkDescriptorBufferInfo materialBufferInfo{
+          .buffer = frame.MaterialBuffer->Get(),
+          .offset = 0,
+          .range = frame.MaterialBuffer->GetSize(),
+      };
+      std::array<VkWriteDescriptorSet, 2> writes{
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = materialSet,
+              .dstBinding = 0,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+              .pImageInfo = &textureInfo,
+          },
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = materialSet,
+              .dstBinding = 1,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              .pBufferInfo = &materialBufferInfo,
+          },
+      };
+      vkUpdateDescriptorSets(m_Context->Device,
+                             static_cast<uint32_t>(writes.size()),
+                             writes.data(), 0, nullptr);
+      materialDescriptorSets.emplace(object.TextureResource, materialSet);
     }
 
     vkCmdBindDescriptorSets(
         frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        m_GBufferPipeline.Layout, 0, 1, &textureSet, 0, nullptr);
+        activePipeline->Layout, MaterialShaderContract::MaterialDescriptorSet,
+        1, &materialSet, 0, nullptr);
 
     vkCmdDrawIndexed(frame.CommandBuffer, object.MeshResource->GetIndexCount(),
                      1, 0, 0, 0);
@@ -1275,10 +2437,13 @@ void Renderer::RecordDeferredLightingPass(FrameData &frame,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
 
   TransitionImageLayout(
       frame.CommandBuffer, gbuffer.EntityID.GetImage(),
@@ -1570,10 +2735,13 @@ void Renderer::RecordGBufferDebugPass(FrameData &frame,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
 
   TransitionImageLayout(frame.CommandBuffer,
                         m_Context->Swapchain.Images[m_ImageIndex],
@@ -1644,17 +2812,6 @@ void Renderer::RecordGBufferDebugPass(FrameData &frame,
 void Renderer::RecordGridPass(FrameData &frame, const RenderView &view) {
   ZoneScopedN("Record Grid Pass");
 
-  TransitionImageLayout(frame.CommandBuffer,
-                        frame.GeometryBuffer.Depth.GetImage(),
-                        VK_IMAGE_ASPECT_DEPTH_BIT,
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_2_SHADER_READ_BIT,
-                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
-                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
-
   VkRenderingAttachmentInfo colorAttachment{
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = m_Context->Swapchain.ImageViews[m_ImageIndex],
@@ -1666,9 +2823,9 @@ void Renderer::RecordGridPass(FrameData &frame, const RenderView &view) {
   VkRenderingAttachmentInfo depthAttachment{
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = frame.GeometryBuffer.Depth.GetView(),
-      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
       .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
   };
 
   VkRenderingInfo renderingInfo{
@@ -1713,75 +2870,56 @@ void Renderer::RecordGridPass(FrameData &frame, const RenderView &view) {
   vkCmdEndRendering(frame.CommandBuffer);
 }
 
-void Renderer::RecordForwardPass(FrameData &frame,
-                                 const RenderWorld &renderWorld) {
-  ZoneScopedN("Record Forward Pass");
+void Renderer::RecordTransparentPass(FrameData &frame,
+                                     const RenderWorld &renderWorld) {
+  ZoneScopedN("Record Transparent Pass");
 
-  TransitionImageLayout(frame.CommandBuffer,
-                        m_Context->Swapchain.Images[m_ImageIndex],
-                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, {},
+  if (renderWorld.TransparentObjects.empty()) {
+    return;
+  }
+
+  TransitionImageLayout(frame.CommandBuffer, frame.SceneColor.Color.GetImage(),
+                        VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
 
-  TransitionImageLayout(frame.CommandBuffer,
-                        frame.GeometryBuffer.Depth.GetImage(),
-                        VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, {},
-                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT);
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.GeometryBuffer.EntityID.GetImage(),
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_2_SHADER_READ_BIT,
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
 
-  TransitionImageLayout(frame.CommandBuffer,
-                        frame.GeometryBuffer.EntityID.GetImage(),
-                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, {},
-                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
-
-  VkClearValue clearColor{
-      .color = {{0.14f, 0.14f, 0.14f, 1.0f}},
-  };
-
-  VkClearValue clearEntityPicking{
-      .color =
-          {
-              .uint32 = {0, 0, 0, 0},
-          },
-  };
-
-  std::array<VkRenderingAttachmentInfo, 2> colorAttachments{};
-  colorAttachments[0] = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = m_Context->Swapchain.ImageViews[m_ImageIndex],
-      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-      .clearValue = clearColor,
-  };
-  colorAttachments[1] = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = frame.GeometryBuffer.EntityID.GetView(),
-      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-      .clearValue = clearEntityPicking,
-  };
-
-  VkClearValue clearDepth{
-      .depthStencil = {1.0f, 0},
+  std::array<VkRenderingAttachmentInfo, 2> colorAttachments{
+      VkRenderingAttachmentInfo{
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = frame.SceneColor.Color.GetView(),
+          .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+      VkRenderingAttachmentInfo{
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = frame.GeometryBuffer.EntityID.GetView(),
+          .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
   };
   VkRenderingAttachmentInfo depthAttachment{
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = frame.GeometryBuffer.Depth.GetView(),
-      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-      .clearValue = clearDepth,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
   };
-
   VkRenderingInfo renderingInfo{
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = {.offset = {0, 0}, .extent = m_Context->Swapchain.Extent},
@@ -1792,9 +2930,6 @@ void Renderer::RecordForwardPass(FrameData &frame,
   };
 
   vkCmdBeginRendering(frame.CommandBuffer, &renderingInfo);
-
-  vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    m_ForwardPipeline.Handle);
 
   VkViewport viewport{
       .x = 0.0f,
@@ -1807,55 +2942,250 @@ void Renderer::RecordForwardPass(FrameData &frame,
   vkCmdSetViewport(frame.CommandBuffer, 0, 1, &viewport);
 
   VkRect2D scissor{
-      .offset{0, 0},
+      .offset = {0, 0},
       .extent = m_Context->Swapchain.Extent,
   };
   vkCmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
 
-  for (const RenderObject &object : renderWorld.Objects) {
-    if (!object.MeshResource || !object.TextureResource)
-      continue;
+  std::unordered_map<Texture *, VkDescriptorSet> materialDescriptorSets;
+  materialDescriptorSets.reserve(renderWorld.TransparentObjects.size());
+  Pipeline *activePipeline = nullptr;
+  const size_t materialOffset = renderWorld.OpaqueObjects.size();
 
-    MeshPushConstants push{
-        .Mvp = m_ActiveCamera.Proj * m_ActiveCamera.View * object.Transform,
+  for (size_t objectIndex = 0;
+       objectIndex < renderWorld.TransparentObjects.size(); ++objectIndex) {
+    const RenderObject &object = renderWorld.TransparentObjects[objectIndex];
+    if (!object.MeshResource || !object.TextureResource) {
+      continue;
+    }
+
+    const MaterialTemplate *materialTemplate = ResolveMaterialTemplate(object);
+    if (!materialTemplate || materialTemplate->GetRenderDomain() !=
+                                 MaterialRenderDomain::ForwardTransparent) {
+      continue;
+    }
+
+    const auto pipelineIt = m_TransparentPipelines.find(materialTemplate);
+    if (pipelineIt == m_TransparentPipelines.end()) {
+      throw std::runtime_error(
+          "Transparent material pipeline was not prepared");
+    }
+
+    Pipeline *objectPipeline = pipelineIt->second.get();
+    if (activePipeline != objectPipeline) {
+      activePipeline = objectPipeline;
+      vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        activePipeline->Handle);
+      vkCmdBindDescriptorSets(
+          frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+          activePipeline->Layout, MaterialShaderContract::FrameDescriptorSet, 1,
+          &m_MaterialFrameDescriptorSets[m_FrameIndex], 0, nullptr);
+      vkCmdBindDescriptorSets(
+          frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+          activePipeline->Layout, MaterialShaderContract::SceneDescriptorSet, 1,
+          &m_TransparentSceneDescriptorSets[m_FrameIndex], 0, nullptr);
+    }
+
+    const uint32_t materialIndex =
+        static_cast<uint32_t>(materialOffset + objectIndex);
+    MaterialObjectPushConstants push{
         .Model = object.Transform,
         .Color = object.Color,
-        .EntityID = object.EntityID,
-        .Metallic = object.Metallic,
-        .Roughness = object.Roughness,
+        .Metadata = glm::uvec4(object.EntityID, materialIndex, 0u, 0u),
     };
-
-    vkCmdPushConstants(frame.CommandBuffer, m_ForwardPipeline.Layout,
+    vkCmdPushConstants(frame.CommandBuffer, activePipeline->Layout,
                        VK_SHADER_STAGE_VERTEX_BIT |
                            VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(MeshPushConstants), &push);
+                       0, sizeof(MaterialObjectPushConstants), &push);
 
-    VkBuffer vertexBuffers[] = {object.MeshResource->GetVertexBuffer()->Get()};
-    VkDeviceSize offsets[] = {0};
-    vkCmdBindVertexBuffers(frame.CommandBuffer, 0, 1, vertexBuffers, offsets);
+    VkBuffer vertexBuffer = object.MeshResource->GetVertexBuffer()->Get();
+    constexpr VkDeviceSize vertexOffset = 0;
+    vkCmdBindVertexBuffers(frame.CommandBuffer, 0, 1, &vertexBuffer,
+                           &vertexOffset);
     vkCmdBindIndexBuffer(frame.CommandBuffer,
                          object.MeshResource->GetIndexBuffer()->Get(), 0,
                          object.MeshResource->GetIndexBuffer()->GetIndexType());
 
-    VkDescriptorSet textureSet = object.TextureResource->GetDescriptorSet();
-    // TODO: Fix This On multithreading
-    if (textureSet == VK_NULL_HANDLE) {
-      object.TextureResource->CreateDescriptorSet(m_TextureDescriptorPool,
-                                                  m_TextureDescriptorSetLayout);
-      textureSet = object.TextureResource->GetDescriptorSet();
+    VkDescriptorSet materialSet = VK_NULL_HANDLE;
+    const auto existingSet =
+        materialDescriptorSets.find(object.TextureResource);
+    if (existingSet != materialDescriptorSets.end()) {
+      materialSet = existingSet->second;
+    } else {
+      VkDescriptorSetAllocateInfo allocateInfo{
+          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+          .descriptorPool = m_MaterialDescriptorPools[m_FrameIndex],
+          .descriptorSetCount = 1,
+          .pSetLayouts = &m_MaterialDescriptorSetLayout,
+      };
+      if (vkAllocateDescriptorSets(m_Context->Device, &allocateInfo,
+                                   &materialSet) != VK_SUCCESS) {
+        throw std::runtime_error(
+            "Failed to allocate transparent material descriptor set");
+      }
+
+      VkDescriptorImageInfo textureInfo{
+          .sampler = object.TextureResource->GetSampler(),
+          .imageView = object.TextureResource->GetImageView(),
+          .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      VkDescriptorBufferInfo materialBufferInfo{
+          .buffer = frame.MaterialBuffer->Get(),
+          .offset = 0,
+          .range = frame.MaterialBuffer->GetSize(),
+      };
+      std::array<VkWriteDescriptorSet, 2> writes{
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = materialSet,
+              .dstBinding = 0,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+              .pImageInfo = &textureInfo,
+          },
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = materialSet,
+              .dstBinding = 1,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              .pBufferInfo = &materialBufferInfo,
+          },
+      };
+      vkUpdateDescriptorSets(m_Context->Device,
+                             static_cast<uint32_t>(writes.size()),
+                             writes.data(), 0, nullptr);
+      materialDescriptorSets.emplace(object.TextureResource, materialSet);
     }
+
     vkCmdBindDescriptorSets(
         frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        m_ForwardPipeline.Layout, 0, 1, &textureSet, 0, nullptr);
+        activePipeline->Layout, MaterialShaderContract::MaterialDescriptorSet,
+        1, &materialSet, 0, nullptr);
 
     vkCmdDrawIndexed(frame.CommandBuffer, object.MeshResource->GetIndexCount(),
                      1, 0, 0, 0);
   }
 
-  // Rendering End
+  vkCmdEndRendering(frame.CommandBuffer);
+
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.GeometryBuffer.EntityID.GetImage(),
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+}
+
+void Renderer::RecordSelectionMaskPass(FrameData &frame,
+                                       const RenderWorld &renderWorld,
+                                       const RenderView &view) {
+  ZoneScopedN("Record Selection Mask Pass");
+
+  if (view.SelectedEntity == Entity::NULL_ENTITY)
+    return;
+
+  const RenderObject *selectedObject = nullptr;
+  const auto findSelected = [&selectedObject, &view](const auto &objects) {
+    const auto object = std::find_if(
+        objects.begin(), objects.end(), [&view](const RenderObject &candidate) {
+          return candidate.EntityID == view.SelectedEntity;
+        });
+    if (object != objects.end())
+      selectedObject = &*object;
+  };
+
+  findSelected(renderWorld.OpaqueObjects);
+  if (!selectedObject)
+    findSelected(renderWorld.TransparentObjects);
+
+  TransitionImageLayout(frame.CommandBuffer, frame.SelectionMask.GetImage(),
+                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, {},
+                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+
+  VkClearValue clearMask{
+      .color = {.uint32 = {Entity::NULL_ENTITY, 0, 0, 0}},
+  };
+  VkRenderingAttachmentInfo maskAttachment{
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = frame.SelectionMask.GetView(),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = clearMask,
+  };
+  VkRenderingInfo renderingInfo{
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0}, .extent = m_Context->Swapchain.Extent},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &maskAttachment,
+  };
+
+  vkCmdBeginRendering(frame.CommandBuffer, &renderingInfo);
+
+  if (selectedObject && selectedObject->MeshResource) {
+    VkViewport viewport{
+        .x = 0.0f,
+        .y = 0.0f,
+        .width = static_cast<float>(m_Context->Swapchain.Extent.width),
+        .height = static_cast<float>(m_Context->Swapchain.Extent.height),
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    vkCmdSetViewport(frame.CommandBuffer, 0, 1, &viewport);
+
+    VkRect2D scissor{
+        .offset = {0, 0},
+        .extent = m_Context->Swapchain.Extent,
+    };
+    vkCmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
+
+    vkCmdBindPipeline(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      m_SelectionMaskPipeline.Handle);
+    vkCmdBindDescriptorSets(
+        frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        m_SelectionMaskPipeline.Layout,
+        MaterialShaderContract::FrameDescriptorSet, 1,
+        &m_MaterialFrameDescriptorSets[m_FrameIndex], 0, nullptr);
+
+    MaterialObjectPushConstants push{
+        .Model = selectedObject->Transform,
+        .Color = selectedObject->Color,
+        .Metadata = glm::uvec4(selectedObject->EntityID, 0u, 0u, 0u),
+    };
+    vkCmdPushConstants(frame.CommandBuffer, m_SelectionMaskPipeline.Layout,
+                       VK_SHADER_STAGE_VERTEX_BIT |
+                           VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0, sizeof(MaterialObjectPushConstants), &push);
+
+    VkBuffer vertexBuffer =
+        selectedObject->MeshResource->GetVertexBuffer()->Get();
+    constexpr VkDeviceSize vertexOffset = 0;
+    vkCmdBindVertexBuffers(frame.CommandBuffer, 0, 1, &vertexBuffer,
+                           &vertexOffset);
+    vkCmdBindIndexBuffer(
+        frame.CommandBuffer,
+        selectedObject->MeshResource->GetIndexBuffer()->Get(), 0,
+        selectedObject->MeshResource->GetIndexBuffer()->GetIndexType());
+    vkCmdDrawIndexed(frame.CommandBuffer,
+                     selectedObject->MeshResource->GetIndexCount(), 1, 0, 0, 0);
+  }
 
   vkCmdEndRendering(frame.CommandBuffer);
-};
+
+  TransitionImageLayout(
+      frame.CommandBuffer, frame.SelectionMask.GetImage(),
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+}
 
 void Renderer::RecordOutlinePass(FrameData &frame, const RenderView &view) {
   ZoneScopedN("Record Outline Pass");
@@ -1924,7 +3254,7 @@ void Renderer::UpdateOutlineDescriptorSets() {
   for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
     VkDescriptorImageInfo imageInfo{
         .sampler = m_OutlineSampler,
-        .imageView = m_Frames[i].GeometryBuffer.EntityID.GetView(),
+        .imageView = m_Frames[i].SelectionMask.GetView(),
         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
     VkWriteDescriptorSet write{
@@ -1996,8 +3326,38 @@ void Renderer::UpdateGBufferDescriptorSets() {
         .offset = 0,
         .range = m_Frames[i].TileSpotLightIndices->GetSize(),
     };
+    VkDescriptorBufferInfo directionalShadowBufferInfo{
+        .buffer = m_Frames[i].DirectionalShadowBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(DirectionalShadowData),
+    };
+    VkDescriptorImageInfo directionalShadowImageInfo{
+        .sampler = m_DirectionalShadowSampler,
+        .imageView = m_Frames[i].DirectionalShadowMap.GetView(),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+    VkDescriptorBufferInfo spotShadowBufferInfo{
+        .buffer = m_Frames[i].SpotShadowBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(SpotShadowData),
+    };
+    VkDescriptorImageInfo spotShadowImageInfo{
+        .sampler = m_DirectionalShadowSampler,
+        .imageView = m_Frames[i].SpotShadowMaps.GetView(),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+    VkDescriptorBufferInfo pointShadowBufferInfo{
+        .buffer = m_Frames[i].PointShadowBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(PointShadowData),
+    };
+    VkDescriptorImageInfo pointShadowImageInfo{
+        .sampler = m_PointShadowSampler,
+        .imageView = m_Frames[i].PointShadowMaps.GetView(),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
 
-    std::array<VkWriteDescriptorSet, 10> writes{};
+    std::array<VkWriteDescriptorSet, 16> writes{};
     for (uint32_t binding = 0; binding < imageInfos.size(); ++binding) {
       writes[binding] = {
           .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -2056,6 +3416,54 @@ void Renderer::UpdateGBufferDescriptorSets() {
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .pBufferInfo = &tileSpotLightIndexBufferInfo,
     };
+    writes[10] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_GBufferDescriptorSets[i],
+        .dstBinding = 10,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &directionalShadowBufferInfo,
+    };
+    writes[11] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_GBufferDescriptorSets[i],
+        .dstBinding = 11,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &directionalShadowImageInfo,
+    };
+    writes[12] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_GBufferDescriptorSets[i],
+        .dstBinding = 12,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &spotShadowBufferInfo,
+    };
+    writes[13] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_GBufferDescriptorSets[i],
+        .dstBinding = 13,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &spotShadowImageInfo,
+    };
+    writes[14] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_GBufferDescriptorSets[i],
+        .dstBinding = 14,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &pointShadowBufferInfo,
+    };
+    writes[15] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_GBufferDescriptorSets[i],
+        .dstBinding = 15,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &pointShadowImageInfo,
+    };
 
     vkUpdateDescriptorSets(m_Context->Device,
                            static_cast<uint32_t>(writes.size()), writes.data(),
@@ -2063,17 +3471,329 @@ void Renderer::UpdateGBufferDescriptorSets() {
   }
 }
 
-void Renderer::UpdateLightBuffers(const RenderWorld &renderWorld) {
-  FrameData &frame = m_Frames[m_FrameIndex];
+void Renderer::UpdateTransparentSceneDescriptorSets() {
+  for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+    FrameData &frame = m_Frames[i];
+    std::array<VkDescriptorBufferInfo, 6> bufferInfos{
+        VkDescriptorBufferInfo{
+            .buffer = frame.PointLightBuffer->Get(),
+            .offset = 0,
+            .range = frame.PointLightBuffer->GetSize(),
+        },
+        VkDescriptorBufferInfo{
+            .buffer = frame.SpotLightBuffer->Get(),
+            .offset = 0,
+            .range = frame.SpotLightBuffer->GetSize(),
+        },
+        VkDescriptorBufferInfo{
+            .buffer = frame.TilePointLightCounts->Get(),
+            .offset = 0,
+            .range = frame.TilePointLightCounts->GetSize(),
+        },
+        VkDescriptorBufferInfo{
+            .buffer = frame.TilePointLightIndices->Get(),
+            .offset = 0,
+            .range = frame.TilePointLightIndices->GetSize(),
+        },
+        VkDescriptorBufferInfo{
+            .buffer = frame.TileSpotLightCounts->Get(),
+            .offset = 0,
+            .range = frame.TileSpotLightCounts->GetSize(),
+        },
+        VkDescriptorBufferInfo{
+            .buffer = frame.TileSpotLightIndices->Get(),
+            .offset = 0,
+            .range = frame.TileSpotLightIndices->GetSize(),
+        },
+    };
 
-  const size_t pointLightCount = std::min(
-      renderWorld.PointLights.size(), static_cast<size_t>(MAX_POINT_LIGHTS));
+    VkDescriptorBufferInfo directionalShadowBufferInfo{
+        .buffer = frame.DirectionalShadowBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(DirectionalShadowData),
+    };
+    VkDescriptorImageInfo directionalShadowImageInfo{
+        .sampler = m_DirectionalShadowSampler,
+        .imageView = frame.DirectionalShadowMap.GetView(),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+    VkDescriptorBufferInfo spotShadowBufferInfo{
+        .buffer = frame.SpotShadowBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(SpotShadowData),
+    };
+    VkDescriptorImageInfo spotShadowImageInfo{
+        .sampler = m_DirectionalShadowSampler,
+        .imageView = frame.SpotShadowMaps.GetView(),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+    VkDescriptorBufferInfo pointShadowBufferInfo{
+        .buffer = frame.PointShadowBuffer->Get(),
+        .offset = 0,
+        .range = sizeof(PointShadowData),
+    };
+    VkDescriptorImageInfo pointShadowImageInfo{
+        .sampler = m_PointShadowSampler,
+        .imageView = frame.PointShadowMaps.GetView(),
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+
+    std::array<VkWriteDescriptorSet, 12> writes{};
+    for (uint32_t bindingIndex = 0; bindingIndex < 6; ++bindingIndex) {
+      writes[bindingIndex] = {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = m_TransparentSceneDescriptorSets[i],
+          .dstBinding = bindingIndex,
+          .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .pBufferInfo = &bufferInfos[bindingIndex],
+      };
+    }
+    writes[6] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_TransparentSceneDescriptorSets[i],
+        .dstBinding = 6,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &directionalShadowBufferInfo,
+    };
+    writes[7] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_TransparentSceneDescriptorSets[i],
+        .dstBinding = 7,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &directionalShadowImageInfo,
+    };
+    writes[8] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_TransparentSceneDescriptorSets[i],
+        .dstBinding = MaterialShaderContract::SceneSpotShadowDataBinding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &spotShadowBufferInfo,
+    };
+    writes[9] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_TransparentSceneDescriptorSets[i],
+        .dstBinding = MaterialShaderContract::SceneSpotShadowMapBinding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &spotShadowImageInfo,
+    };
+    writes[10] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_TransparentSceneDescriptorSets[i],
+        .dstBinding = MaterialShaderContract::ScenePointShadowDataBinding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &pointShadowBufferInfo,
+    };
+    writes[11] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = m_TransparentSceneDescriptorSets[i],
+        .dstBinding = MaterialShaderContract::ScenePointShadowMapBinding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &pointShadowImageInfo,
+    };
+    vkUpdateDescriptorSets(m_Context->Device,
+                           static_cast<uint32_t>(writes.size()), writes.data(),
+                           0, nullptr);
+  }
+}
+
+void Renderer::UpdateMaterialShaderData(const RenderWorld &renderWorld,
+                                        const RenderView &view) {
+  const size_t renderObjectCount =
+      renderWorld.OpaqueObjects.size() + renderWorld.TransparentObjects.size();
+  if (renderObjectCount > MAX_RENDER_OBJECTS) {
+    throw std::runtime_error("RenderWorld exceeds material buffer capacity");
+  }
+
+  const float width = static_cast<float>(m_Context->Swapchain.Extent.width);
+  const float height = static_cast<float>(m_Context->Swapchain.Extent.height);
+  const uint32_t pointLightCount = static_cast<uint32_t>(std::min(
+      renderWorld.PointLights.size(), static_cast<size_t>(MAX_POINT_LIGHTS)));
+  const uint32_t spotLightCount = static_cast<uint32_t>(std::min(
+      renderWorld.SpotLights.size(), static_cast<size_t>(MAX_SPOT_LIGHTS)));
+  MaterialFrameData frameData{
+      .View = view.Camera.View,
+      .Projection = view.Camera.Proj,
+      .ViewProjection = view.Camera.Proj * view.Camera.View,
+      .CameraPositionTime =
+          glm::vec4(glm::vec3(glm::inverse(view.Camera.View)[3]), view.Time),
+      .ViewportSize =
+          glm::vec4(width, height, width > 0.0f ? 1.0f / width : 0.0f,
+                    height > 0.0f ? 1.0f / height : 0.0f),
+      .DirectionalLightDirection = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f),
+      .DirectionalLightColorIntensity = glm::vec4(0.0f),
+      .LightingSettings = glm::vec4(0.15f, 0.0f, 0.0f, 0.0f),
+      .LightCounts = glm::uvec4(pointLightCount, spotLightCount,
+                                m_LightTileCountX, m_LightTileCountY),
+  };
+
+  if (!renderWorld.DirectionalLights.empty()) {
+    frameData.DirectionalLightDirection =
+        renderWorld.DirectionalLights.front().Direction;
+    frameData.DirectionalLightColorIntensity =
+        renderWorld.DirectionalLights.front().ColorIntensity;
+    frameData.LightingSettings.y = 1.0f;
+  }
+
+  FrameData &frame = m_Frames[m_FrameIndex];
+  frame.MaterialFrameBuffer->Update(&frameData, sizeof(frameData));
+
+  m_MaterialUploadData.clear();
+  m_MaterialUploadData.resize(renderObjectCount);
+
+  const auto uploadQueue = [this](const std::vector<RenderObject> &objects,
+                                  size_t destinationOffset) {
+    for (size_t i = 0; i < objects.size(); ++i) {
+      const RenderObject &object = objects[i];
+      GPUMaterialData &material = m_MaterialUploadData[destinationOffset + i];
+      material = GPUMaterialData{};
+
+      const MaterialTemplate *materialTemplate =
+          ResolveMaterialTemplate(object);
+      if (!materialTemplate) {
+        throw std::runtime_error(
+            "Render object has no material and StandardPBR is unavailable");
+      }
+
+      const auto &definitions = materialTemplate->GetDescription().Parameters;
+      for (size_t parameterIndex = 0; parameterIndex < definitions.size();
+           ++parameterIndex) {
+        const MaterialParameterValue *value =
+            object.Material ? object.Material->GetParameter(parameterIndex)
+                            : &definitions[parameterIndex].DefaultValue;
+        if (value) {
+          material.Parameters[parameterIndex] = PackMaterialParameter(*value);
+        }
+      }
+    }
+  };
+
+  uploadQueue(renderWorld.OpaqueObjects, 0);
+  uploadQueue(renderWorld.TransparentObjects, renderWorld.OpaqueObjects.size());
+
+  frame.MaterialBuffer->Update(m_MaterialUploadData.data(),
+                               m_MaterialUploadData.size() *
+                                   sizeof(GPUMaterialData));
+}
+
+void Renderer::UpdateSpotShadowData(const RenderWorld &renderWorld) {
   const size_t spotLightCount = std::min(renderWorld.SpotLights.size(),
                                          static_cast<size_t>(MAX_SPOT_LIGHTS));
 
-  frame.PointLightBuffer->Update(renderWorld.PointLights.data(),
+  m_SpotLightUploadData.assign(renderWorld.SpotLights.begin(),
+                               renderWorld.SpotLights.begin() + spotLightCount);
+  m_SpotShadowData = SpotShadowData{};
+
+  uint32_t shadowSlot = 0;
+  for (SpotLightData &light : m_SpotLightUploadData) {
+    light.ShadowSettings.y = -1.0f;
+    if (light.ShadowSettings.x < 0.5f || shadowSlot >= MAX_SPOT_SHADOWS) {
+      continue;
+    }
+
+    const glm::vec3 position = glm::vec3(light.PositionRange);
+    glm::vec3 direction = glm::vec3(light.DirectionInnerConeCos);
+    const float directionLength = glm::length(direction);
+    const float range = light.PositionRange.w;
+    if (directionLength < 0.0001f || range <= 0.02f) {
+      continue;
+    }
+    direction /= directionLength;
+
+    const float outerConeCos =
+        glm::clamp(light.OuterConeCos.x, -0.9999f, 0.9999f);
+    const float fieldOfView =
+        glm::clamp(2.0f * glm::acos(outerConeCos), glm::radians(1.0f),
+                   glm::radians(178.0f));
+    const float nearPlane = glm::max(0.01f, glm::min(0.1f, range * 0.01f));
+    const glm::vec3 up =
+        std::abs(glm::dot(direction, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
+            ? glm::vec3(1.0f, 0.0f, 0.0f)
+            : glm::vec3(0.0f, 1.0f, 0.0f);
+
+    const glm::mat4 lightView = glm::lookAt(position, position + direction, up);
+    glm::mat4 lightProjection =
+        glm::perspective(fieldOfView, 1.0f, nearPlane, range);
+    lightProjection[1][1] *= -1.0f;
+
+    m_SpotShadowData.ViewProjections[shadowSlot] = lightProjection * lightView;
+    light.ShadowSettings.y = static_cast<float>(shadowSlot);
+    ++shadowSlot;
+  }
+
+  m_SpotShadowData.Settings =
+      glm::vec4(static_cast<float>(shadowSlot),
+                1.0f / static_cast<float>(SPOT_SHADOW_RESOLUTION), 0.0f, 0.0f);
+  m_Frames[m_FrameIndex].SpotShadowBuffer->Update(&m_SpotShadowData,
+                                                  sizeof(m_SpotShadowData));
+}
+
+void Renderer::UpdatePointShadowData(const RenderWorld &renderWorld) {
+  const size_t pointLightCount = std::min(renderWorld.PointLights.size(),
+                                          static_cast<size_t>(MAX_POINT_LIGHTS));
+  m_PointLightUploadData.assign(renderWorld.PointLights.begin(),
+                                renderWorld.PointLights.begin() +
+                                    pointLightCount);
+  m_PointShadowData = PointShadowData{};
+  m_PointShadowViewProjections = {};
+
+  constexpr std::array<glm::vec3, 6> directions{
+      glm::vec3(1.0f, 0.0f, 0.0f),  glm::vec3(-1.0f, 0.0f, 0.0f),
+      glm::vec3(0.0f, 1.0f, 0.0f),  glm::vec3(0.0f, -1.0f, 0.0f),
+      glm::vec3(0.0f, 0.0f, 1.0f),  glm::vec3(0.0f, 0.0f, -1.0f),
+  };
+  constexpr std::array<glm::vec3, 6> upVectors{
+      glm::vec3(0.0f, -1.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+      glm::vec3(0.0f, 0.0f, 1.0f),  glm::vec3(0.0f, 0.0f, -1.0f),
+      glm::vec3(0.0f, -1.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+  };
+
+  uint32_t shadowSlot = 0;
+  for (PointLightData &light : m_PointLightUploadData) {
+    light.ShadowSettings.y = -1.0f;
+    const float range = light.PositionRange.w;
+    if (light.ShadowSettings.x < 0.5f || shadowSlot >= MAX_POINT_SHADOWS ||
+        range <= POINT_SHADOW_NEAR_PLANE) {
+      continue;
+    }
+
+    const glm::vec3 position = glm::vec3(light.PositionRange);
+    glm::mat4 projection = glm::perspective(
+        glm::radians(90.0f), 1.0f, POINT_SHADOW_NEAR_PLANE, range);
+    projection[1][1] *= -1.0f;
+
+    for (uint32_t face = 0; face < 6; ++face) {
+      m_PointShadowViewProjections[shadowSlot][face] =
+          projection *
+          glm::lookAt(position, position + directions[face], upVectors[face]);
+    }
+    light.ShadowSettings.y = static_cast<float>(shadowSlot);
+    ++shadowSlot;
+  }
+
+  m_PointShadowData.Settings =
+      glm::vec4(static_cast<float>(shadowSlot),
+                1.0f / static_cast<float>(POINT_SHADOW_RESOLUTION),
+                POINT_SHADOW_NEAR_PLANE, 0.0f);
+  m_Frames[m_FrameIndex].PointShadowBuffer->Update(&m_PointShadowData,
+                                                   sizeof(m_PointShadowData));
+}
+
+void Renderer::UpdateLightBuffers(const RenderWorld &renderWorld) {
+  FrameData &frame = m_Frames[m_FrameIndex];
+
+  const size_t pointLightCount = m_PointLightUploadData.size();
+  const size_t spotLightCount = m_SpotLightUploadData.size();
+
+  frame.PointLightBuffer->Update(m_PointLightUploadData.data(),
                                  pointLightCount * sizeof(PointLightData));
-  frame.SpotLightBuffer->Update(renderWorld.SpotLights.data(),
+  frame.SpotLightBuffer->Update(m_SpotLightUploadData.data(),
                                 spotLightCount * sizeof(SpotLightData));
 }
 
@@ -2107,9 +3827,11 @@ void Renderer::Resize() {
 
   CreateGBufferImages();
   CreateHDRSceneColorImages();
+  CreateSelectionMaskImages();
   CreateTiledLightCullingBuffers();
 
   UpdateGBufferDescriptorSets();
+  UpdateTransparentSceneDescriptorSets();
   UpdateToneMappingDescriptorSets();
   UpdateOutlineDescriptorSets();
 

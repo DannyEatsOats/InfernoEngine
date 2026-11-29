@@ -58,7 +58,10 @@ void Pipeline::Init(VkDevice device, PipelineDescription &description) {
       .polygonMode = VK_POLYGON_MODE_FILL,
       .cullMode = description.CullMode,
       .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
-      .depthBiasEnable = VK_FALSE,
+      .depthBiasEnable = description.DepthBias,
+      .depthBiasConstantFactor = description.DepthBiasConstant,
+      .depthBiasClamp = 0.0f,
+      .depthBiasSlopeFactor = description.DepthBiasSlope,
       .lineWidth = description.LineWidth,
   };
 

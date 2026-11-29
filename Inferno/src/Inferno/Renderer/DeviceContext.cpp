@@ -130,7 +130,8 @@ bool IsDeviceSuitable(VkPhysicalDevice device, VkSurfaceKHR surface) {
        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
 
   return indices.IsComplete() && extensionsSupported && swapChainAdequate &&
-         supportedFeatures.samplerAnisotropy && supportedFeatures.wideLines && formatSupportsBlitting;
+         supportedFeatures.samplerAnisotropy && supportedFeatures.wideLines &&
+         supportedFeatures.imageCubeArray && formatSupportsBlitting;
 }
 
 void DeviceContext::StartUp(void *windowHandle) {
@@ -296,6 +297,7 @@ void DeviceContext::CreateLogicalDevice() {
   deviceFeatures.samplerAnisotropy = VK_TRUE;
   deviceFeatures.independentBlend = VK_TRUE;
   deviceFeatures.wideLines = VK_TRUE;
+  deviceFeatures.imageCubeArray = VK_TRUE;
 
   VkPhysicalDeviceVulkan11Features features11{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,

@@ -248,18 +248,23 @@ void Engine::GAME_Update(DeltaTime deltaTime) {
 void Engine::BuildRenderWorld() {
   ZoneScopedN("Build Render World");
 
-  m_RenderWorld.OpaqueObjects.clear();
-  m_RenderWorld.TransparentObjects.clear();
-  m_RenderWorld.DirectionalLights.clear();
-  m_RenderWorld.PointLights.clear();
-  m_RenderWorld.SpotLights.clear();
+  m_FrameArena.Reset();
 
   const auto &entities = m_ActiveScene->GetEntities();
-  m_RenderWorld.OpaqueObjects.reserve(entities.size());
-  m_RenderWorld.TransparentObjects.reserve(entities.size());
-  m_RenderWorld.DirectionalLights.reserve(entities.size());
-  m_RenderWorld.PointLights.reserve(entities.size());
-  m_RenderWorld.SpotLights.reserve(entities.size());
+  auto opaqueObjects =
+      m_FrameArena.AllocateArray<RenderObject>(entities.size());
+  auto transparentObjects =
+      m_FrameArena.AllocateArray<RenderObject>(entities.size());
+  auto directionalLights =
+      m_FrameArena.AllocateArray<DirectionalLightData>(entities.size());
+  auto pointLights = m_FrameArena.AllocateArray<PointLightData>(entities.size());
+  auto spotLights = m_FrameArena.AllocateArray<SpotLightData>(entities.size());
+
+  size_t opaqueObjectCount = 0;
+  size_t transparentObjectCount = 0;
+  size_t directionalLightCount = 0;
+  size_t pointLightCount = 0;
+  size_t spotLightCount = 0;
 
   for (Entity *entity : entities) {
     auto *transform = entity->GetComponent<TransformComponent>();
@@ -276,7 +281,7 @@ void Engine::BuildRenderWorld() {
       direction = glm::normalize(transform->GetRotation() *
                                  glm::vec3(0.0f, 0.0f, -1.0f));
 
-      m_RenderWorld.DirectionalLights.push_back({
+      directionalLights[directionalLightCount++] = {
           .Direction = glm::vec4(direction, 0.0f),
           .ColorIntensity = glm::vec4(directionalLight->GetColor(),
                                       directionalLight->GetIntensity()),
@@ -288,11 +293,11 @@ void Engine::BuildRenderWorld() {
           .ShadowFilterSettings =
               glm::vec4(directionalLight->GetShadowFilterRadius(),
                         directionalLight->GetShadowStrength(), 0.0f, 0.0f),
-      });
+      };
     }
 
     if (pointLight) {
-      m_RenderWorld.PointLights.push_back({
+      pointLights[pointLightCount++] = {
           .PositionRange =
               glm::vec4(transform->GetPosition(), pointLight->GetRange()),
           .ColorIntensity =
@@ -304,7 +309,7 @@ void Engine::BuildRenderWorld() {
           .ShadowFilterSettings =
               glm::vec4(pointLight->GetShadowFilterRadius(),
                         pointLight->GetShadowStrength(), 0.0f, 0.0f),
-      });
+      };
     }
 
     if (spotLight) {
@@ -316,7 +321,7 @@ void Engine::BuildRenderWorld() {
       const float outerConeCos =
           glm::cos(glm::radians(spotLight->GetOuterConeAngleDegrees()));
 
-      m_RenderWorld.SpotLights.push_back({
+      spotLights[spotLightCount++] = {
           .PositionRange =
               glm::vec4(transform->GetPosition(), spotLight->GetRange()),
           .DirectionInnerConeCos = glm::vec4(direction, innerConeCos),
@@ -331,7 +336,7 @@ void Engine::BuildRenderWorld() {
           .ShadowFilterSettings =
               glm::vec4(spotLight->GetShadowFilterRadius(),
                         spotLight->GetShadowStrength(), 0.0f, 0.0f),
-      });
+      };
     }
 
     auto *meshComponent = entity->GetComponent<MeshComponent>();
@@ -377,11 +382,19 @@ void Engine::BuildRenderWorld() {
     const MaterialInstance *material = renderObject.Material;
     if (material && material->GetTemplate().GetRenderDomain() ==
                         MaterialRenderDomain::ForwardTransparent) {
-      m_RenderWorld.TransparentObjects.push_back(renderObject);
+      transparentObjects[transparentObjectCount++] = renderObject;
     } else {
-      m_RenderWorld.OpaqueObjects.push_back(renderObject);
+      opaqueObjects[opaqueObjectCount++] = renderObject;
     }
   }
+
+  m_RenderWorld.OpaqueObjects = opaqueObjects.first(opaqueObjectCount);
+  m_RenderWorld.TransparentObjects =
+      transparentObjects.first(transparentObjectCount);
+  m_RenderWorld.DirectionalLights =
+      directionalLights.first(directionalLightCount);
+  m_RenderWorld.PointLights = pointLights.first(pointLightCount);
+  m_RenderWorld.SpotLights = spotLights.first(spotLightCount);
 
   // Conventional alpha blending is order-dependent. Keep transparent objects
   // contiguous and draw their origins from farthest to nearest.

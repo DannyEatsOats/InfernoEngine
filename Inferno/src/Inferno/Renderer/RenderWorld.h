@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include <glm/glm.hpp>
-#include <vector>
+#include <span>
 
 namespace Inferno {
 
@@ -59,11 +59,11 @@ struct RenderWorld {
   // Render-domain queues are stored separately so each pass walks only the
   // objects it can render. Transparent objects will be consumed by the
   // forward transparent pass after opaque deferred lighting.
-  std::vector<RenderObject> OpaqueObjects;
-  std::vector<RenderObject> TransparentObjects;
-  std::vector<DirectionalLightData> DirectionalLights;
-  std::vector<PointLightData> PointLights;
-  std::vector<SpotLightData> SpotLights;
+  std::span<RenderObject> OpaqueObjects;
+  std::span<RenderObject> TransparentObjects;
+  std::span<DirectionalLightData> DirectionalLights;
+  std::span<PointLightData> PointLights;
+  std::span<SpotLightData> SpotLights;
 };
 
 } // namespace Inferno

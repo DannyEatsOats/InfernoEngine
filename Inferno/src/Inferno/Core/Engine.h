@@ -72,6 +72,7 @@ private:
 
   RuntimeMode m_RuntimeMode = RuntimeMode::EDITOR;
   RenderWorld m_RenderWorld;
+  ArenaAllocator m_FrameArena{MiB(16)};
   RenderView m_RenderView{};
   std::vector<DebugLineVertex> m_DebugLineVertices;
 };

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <span>
+#include <type_traits>
 #include <utility>
 
 namespace Inferno {
@@ -72,6 +74,29 @@ public:
     m_Position += sizeof(T);
 
     return ::new (ptr) T();
+  }
+
+  template <typename T> std::span<T> AllocateArray(size_t count) {
+    static_assert(std::is_trivially_destructible_v<T>);
+    static_assert(std::is_default_constructible_v<T>);
+
+    if (count == 0)
+      return {};
+    if (count > m_Capacity / sizeof(T))
+      throw std::bad_alloc();
+
+    const MemMarker marker = GetMarker();
+    T *data = reinterpret_cast<T *>(
+        AllocateBytes(count * sizeof(T), alignof(T)));
+    try {
+      for (size_t i = 0; i < count; ++i)
+        std::construct_at(data + i);
+    } catch (...) {
+      RewindTo(marker);
+      throw;
+    }
+
+    return {data, count};
   }
 
   // Override aligment for SIMD types

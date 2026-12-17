@@ -3647,7 +3647,7 @@ void Renderer::UpdateMaterialShaderData(const RenderWorld &renderWorld,
   m_MaterialUploadData.clear();
   m_MaterialUploadData.resize(renderObjectCount);
 
-  const auto uploadQueue = [this](const std::vector<RenderObject> &objects,
+  const auto uploadQueue = [this](std::span<const RenderObject> objects,
                                   size_t destinationOffset) {
     for (size_t i = 0; i < objects.size(); ++i) {
       const RenderObject &object = objects[i];
